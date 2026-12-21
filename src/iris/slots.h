@@ -30,7 +30,8 @@ struct Layout {
     uint32_t fourcc = 0; // VA fourcc (NV12 / P010)
     unsigned width = 0, height = 0; // visible
     unsigned stride = 0;
-    unsigned storage_height = 0; // rows before the chroma plane
+    unsigned storage_height = 0; // whole luma rows before the chroma plane
+    unsigned chroma_skew = 0; // bytes between the last whole row slot and chroma
     unsigned data_offset = 0;
     unsigned size = 0;
     // QCOM_COMPRESSED when the CAPTURE format is Q08C.
@@ -43,7 +44,7 @@ struct Layout {
     Plane planes[4];
     unsigned plane_count = 0;
     bool compressed() const { return plane_count != 0; }
-    unsigned chroma_offset() const { return data_offset + stride * storage_height; }
+    unsigned chroma_offset() const { return data_offset + stride * storage_height + chroma_skew; }
 };
 
 class Frame {

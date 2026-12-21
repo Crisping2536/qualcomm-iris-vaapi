@@ -72,6 +72,13 @@ public:
         return static_cast<bool>(file >> value) && value == "Y";
     }
 
+    bool capture_fence_supported() const override
+    {
+        std::ifstream file("/sys/module/qcom_iris/parameters/capture_fence");
+        std::string value;
+        return static_cast<bool>(file >> value) && value == "Y";
+    }
+
     std::string platform() const override
     {
         // By device number, not by name: the node's name is not stable
@@ -335,7 +342,7 @@ public:
         checked(fd_, on ? VIDIOC_STREAMON : VIDIOC_STREAMOFF, &type, on ? "STREAMON" : "STREAMOFF");
     }
 
-    void set_frame_rate(Queue queue, unsigned num, unsigned den) override
+    bool set_frame_rate(Queue queue, unsigned num, unsigned den) override
     {
         v4l2_streamparm parm = {};
         parm.type = buf_type(queue);
@@ -346,7 +353,11 @@ public:
         // as 30 s per frame) is not a harmless mistake.
         interval.numerator = den;
         interval.denominator = num;
-        checked(fd_, VIDIOC_S_PARM, &parm, "S_PARM");
+        if (call(fd_, VIDIOC_S_PARM, &parm) == 0)
+            return true;
+        if (errno == EINVAL || errno == ENOTTY)
+            return false;
+        throw Error(VA_STATUS_ERROR_OPERATION_FAILED, std::string("S_PARM: ") + std::strerror(errno));
     }
 
     void subscribe(uint32_t event_type) override

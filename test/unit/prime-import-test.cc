@@ -7,6 +7,7 @@
 // validator is device-free on purpose.
 
 #include "../../src/iris/alloc.h"
+#include "../../src/iris/publish.h"
 #include "../../src/util/error.h"
 #include "../../src/util/prime.h"
 
@@ -18,6 +19,8 @@
 
 extern "C" {
 #include <libdrm/drm_fourcc.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <va/va.h>
 #include <va/va_drmcommon.h>
 }
@@ -193,23 +196,128 @@ void test_prime2_rejections()
     std::swap(descriptor.layers[0].drm_format, descriptor.layers[1].drm_format);
     check(status(descriptor) == invalid, "luma and chroma layers in the wrong order are refused");
     descriptor = prime2(fourcc);
-    descriptor.layers[0].pitch[0] = 2048;
-    check(status(descriptor) == invalid, "a client pitch the firmware does not write is refused");
+    descriptor.layers[0].pitch[0] = width - 16;
+    descriptor.layers[0].pitch[1] = width - 16;
+    check(status(descriptor) == invalid, "a pitch narrower than the picture width is refused");
     descriptor = prime2(fourcc);
     descriptor.layers[0].pitch[1] = 2048;
     check(status(descriptor) == invalid, "a chroma pitch that differs from luma is refused");
     descriptor = prime2(fourcc);
-    descriptor.layers[0].offset[0] = 4096;
-    check(status(descriptor) == invalid, "luma not at the object start is refused");
+    descriptor.layers[0].offset[1] = width * (height - 16);
+    check(status(descriptor) == invalid, "chroma overlapping the luma plane is refused");
     descriptor = prime2(fourcc);
-    descriptor.layers[0].offset[1] += 16;
-    check(status(descriptor) == invalid, "chroma at the wrong offset is refused");
+    descriptor.layers[0].offset[1] += 1;
+    check(status(descriptor) == invalid, "unaligned chroma offset is refused");
     descriptor = prime2(fourcc);
-    descriptor.objects[0].size -= 4096;
+    descriptor.objects[0].size = descriptor.layers[0].offset[1] + width * (height / 2) - 4096;
     check(status(descriptor) == invalid, "a descriptor smaller than its planes is refused");
     descriptor = prime2(fourcc);
     check(status(descriptor, width, height, descriptor.objects[0].size - 1) == invalid,
         "an allocation smaller than the descriptor claims is refused");
+}
+
+// Mesa's freedreno places a linear 1080p NV12 chroma plane on the next 4 KiB
+// page boundary after luma (offset 2076672 = 1081.6 rows, chroma_skew = 1152).
+// Accept it (along with padded pitches and non-zero luma offsets) so Copy,
+// VPP and staged encoding work without rejecting Chromium's GBM surfaces.
+void test_linear_skewed_and_padded_imports()
+{
+    VADRMPRIMESurfaceDescriptor freedreno = prime2(VA_FOURCC_NV12);
+    freedreno.layers[0].pitch[0] = 1920;
+    freedreno.layers[0].pitch[1] = 1920;
+    freedreno.layers[0].offset[0] = 0;
+    freedreno.layers[0].offset[1] = 2076672; // align_up(1920 * 1080, 4096)
+    freedreno.objects[0].size = 3117056; // align_up(2076672 + 1920 * 540, 4096)
+    const iris::PlaneLayout skewed
+        = iris::validate_prime2(freedreno, width, height, VA_FOURCC_NV12, freedreno.objects[0].size);
+    check(skewed.data_offset == 0 && skewed.stride == 1920 && skewed.storage_height == 1081
+            && skewed.chroma_skew == 1152 && skewed.chroma_offset == 2076672 && skewed.size == 3117056,
+        "freedreno 1080p page-aligned NV12 imports with exact chroma_skew");
+    check(status_of([&] {
+              return iris::validate_prime2(split_layers(freedreno), width, height, VA_FOURCC_NV12,
+                  freedreno.objects[0].size);
+          }) == -1,
+        "split-layer freedreno 1080p page-aligned NV12 imports");
+
+    VADRMPRIMESurfaceDescriptor padded = prime2(VA_FOURCC_NV12);
+    padded.layers[0].pitch[0] = 2048;
+    padded.layers[0].pitch[1] = 2048;
+    padded.layers[0].offset[0] = 4096;
+    padded.layers[0].offset[1] = 4096 + 2048 * 1080 + 64;
+    padded.objects[0].size = padded.layers[0].offset[1] + 2048 * 540;
+    const iris::PlaneLayout pl
+        = iris::validate_prime2(padded, width, height, VA_FOURCC_NV12, padded.objects[0].size);
+    check(pl.data_offset == 4096 && pl.stride == 2048 && pl.storage_height == 1080 && pl.chroma_skew == 64
+            && pl.chroma_offset == padded.layers[0].offset[1],
+        "padded pitch and non-zero luma offset import cleanly");
+
+    // Adreno GPU copy 64-byte alignment rule.
+    iris::Layout aligned = iris::stable_layout(VA_FOURCC_NV12, 1920, 1080);
+    check(iris::gpu_copy_aligned(aligned), "standard CAPTURE layout is 64-byte aligned for GPU copy");
+    iris::Layout bad_pitch = aligned;
+    bad_pitch.stride = 1924;
+    check(!iris::gpu_copy_aligned(bad_pitch), "non-64-byte pitch falls back to CPU copy");
+    iris::Layout bad_y = aligned;
+    bad_y.data_offset = 16;
+    check(!iris::gpu_copy_aligned(bad_y), "non-64-byte luma offset falls back to CPU copy");
+    iris::Layout bad_uv = aligned;
+    bad_uv.chroma_skew = 16;
+    check(!iris::gpu_copy_aligned(bad_uv), "non-64-byte chroma offset falls back to CPU copy");
+    iris::Layout ok_skew = aligned;
+    ok_skew.storage_height = 1081;
+    ok_skew.chroma_skew = 1152; // 2076672 % 64 == 0
+    check(iris::gpu_copy_aligned(ok_skew), "page-aligned freedreno chroma offset stays 64-byte aligned");
+
+    // End-to-end staging copy from a skewed linear buffer into a CAPTURE layout.
+    const unsigned w = 64, h = 36;
+    iris::Layout src_layout;
+    src_layout.fourcc = VA_FOURCC_NV12;
+    src_layout.width = w;
+    src_layout.height = h;
+    src_layout.stride = 68; // intentionally not 64-byte aligned
+    src_layout.data_offset = 16;
+    src_layout.storage_height = 36;
+    src_layout.chroma_skew = 24;
+    src_layout.size = src_layout.chroma_offset() + src_layout.stride * (h / 2);
+
+    const int src_fd = memfd_create("skew-src", MFD_CLOEXEC);
+    const int dst_fd = memfd_create("skew-dst", MFD_CLOEXEC);
+    check(src_fd >= 0 && dst_fd >= 0, "memfd allocation for staging copy test");
+    if (src_fd >= 0 && dst_fd >= 0) {
+        const iris::Layout dst_layout = iris::stable_layout(VA_FOURCC_NV12, w, h);
+        check(ftruncate(src_fd, src_layout.size) == 0 && ftruncate(dst_fd, dst_layout.size) == 0,
+            "ftruncate staging test buffers");
+        auto* src_mem = static_cast<uint8_t*>(
+            mmap(nullptr, src_layout.size, PROT_READ | PROT_WRITE, MAP_SHARED, src_fd, 0));
+        check(src_mem != MAP_FAILED, "mmap staging source");
+        if (src_mem != MAP_FAILED) {
+            std::memset(src_mem, 0xEE, src_layout.size);
+            for (unsigned y = 0; y < h; ++y)
+                for (unsigned x = 0; x < w; ++x)
+                    src_mem[src_layout.data_offset + y * src_layout.stride + x] = static_cast<uint8_t>((y * 7 + x) & 0xff);
+            for (unsigned y = 0; y < h / 2; ++y)
+                for (unsigned x = 0; x < w; ++x)
+                    src_mem[src_layout.chroma_offset() + y * src_layout.stride + x]
+                        = static_cast<uint8_t>((0x80 + y * 5 + x) & 0xff);
+            munmap(src_mem, src_layout.size);
+
+            iris::StableBuffer dst(dst_fd, dst_layout.size, iris::MemoryOrigin::DmaHeap, dst_layout);
+            iris::copy_linear_dmabuf(src_fd, src_layout, src_layout.size, dst);
+            uint8_t* dst_mem = dst.map();
+            bool ok = true;
+            for (unsigned y = 0; y < h && ok; ++y)
+                for (unsigned x = 0; x < w && ok; ++x)
+                    ok = dst_mem[y * dst_layout.stride + x] == static_cast<uint8_t>((y * 7 + x) & 0xff);
+            for (unsigned y = 0; y < h / 2 && ok; ++y)
+                for (unsigned x = 0; x < w && ok; ++x)
+                    ok = dst_mem[dst_layout.chroma_offset() + y * dst_layout.stride + x]
+                        == static_cast<uint8_t>((0x80 + y * 5 + x) & 0xff);
+            check(ok, "copy_linear_dmabuf reproduces every Y and UV byte from a skewed buffer");
+        } else {
+            close(dst_fd);
+        }
+        close(src_fd);
+    }
 }
 
 // The kernel's QC08C layout (iris_yuv_buffer_size_qc08c): four 4 KiB-aligned
@@ -313,18 +421,23 @@ void test_prime1()
     check(status(buffers) == invalid, "a tiled PRIME_1 buffer is refused");
     buffers = prime1(fourcc);
     buffers.pitches[0] = 2048;
-    check(status(buffers) == invalid, "a PRIME_1 pitch the firmware does not write is refused");
-    buffers = prime1(fourcc);
+    buffers.pitches[1] = 2048;
     buffers.offsets[0] = 4096;
-    check(status(buffers) == invalid, "PRIME_1 luma not at the start is refused");
+    buffers.offsets[1] = 4096 + 2048 * 1080 + 64;
+    buffers.data_size = buffers.offsets[1] + 2048 * 540;
+    check(status(buffers) == -1, "a PRIME_1 buffer with padded pitch and skewed chroma is accepted");
     buffers = prime1(fourcc);
-    buffers.offsets[1] -= 16;
-    check(status(buffers) == invalid, "PRIME_1 chroma at the wrong offset is refused");
+    buffers.pitches[0] = width - 16;
+    buffers.pitches[1] = width - 16;
+    check(status(buffers) == invalid, "a PRIME_1 pitch narrower than the width is refused");
+    buffers = prime1(fourcc);
+    buffers.offsets[1] = width * (height - 16);
+    check(status(buffers) == invalid, "PRIME_1 chroma overlapping luma is refused");
     buffers = prime1(fourcc);
     buffers.num_buffers = 2;
     check(status(buffers) == invalid, "two PRIME_1 buffers are refused");
     buffers = prime1(fourcc);
-    buffers.data_size -= 4096;
+    buffers.data_size = buffers.offsets[1] + width * (height / 2) - 4096;
     check(status(buffers) == invalid, "a PRIME_1 table smaller than its planes is refused");
 }
 
@@ -335,6 +448,7 @@ int main()
     test_layout_is_shared();
     test_prime2_accepts_the_capture_layout();
     test_prime2_rejections();
+    test_linear_skewed_and_padded_imports();
     test_ubwc_layout();
     test_ubwc_import();
     test_prime1();

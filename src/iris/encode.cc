@@ -242,13 +242,16 @@ void EncoderSession::configure(
         if (const auto roi = device_->query_control(kRoiDeltaQpControl))
             roi_capacity_ = roi->dims[0];
 
-    // S_PARM cannot change while streaming, so one rate per session.
     prepare_ = std::move(prepare);
     rate_num_ = params.frame_rate_num ? params.frame_rate_num : 30;
     rate_den_ = params.frame_rate_den ? params.frame_rate_den : 1;
     frame_us_ = std::max<uint64_t>(1, 1000000ull * rate_den_ / rate_num_);
-    device_->set_frame_rate(Queue::Capture, rate_num_, rate_den_);
-    device_->set_frame_rate(Queue::Output, rate_num_, rate_den_);
+    // V4L2 stateful encoder sets the frame interval on OUTPUT first. Older Iris
+    // kernels also expect CAPTURE S_PARM for rate control, while newer kernels
+    // reject CAPTURE S_PARM with EINVAL.
+    require(device_->set_frame_rate(Queue::Output, rate_num_, rate_den_), "encoder OUTPUT S_PARM failed",
+        VA_STATUS_ERROR_OPERATION_FAILED);
+    capture_frame_rate_ = device_->set_frame_rate(Queue::Capture, rate_num_, rate_den_);
 
     // Per-context control; apply_dynamic() refuses a later change.
     if (params.slices > 1) {
@@ -469,6 +472,20 @@ void EncoderSession::apply_dynamic(const EncodeParams& params)
         set_control(V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, static_cast<int32_t>(peak), "peak bitrate");
         applied_.peak_bitrate = peak;
     }
+    if (params.frame_rate_set && params.frame_rate_num && params.frame_rate_den
+        && (params.frame_rate_num != rate_num_ || params.frame_rate_den != rate_den_)) {
+        if (applied_.slices > 1)
+            require(params.frame_rate_num / params.frame_rate_den <= 60,
+                "multi-slice encode is limited to 60 fps", VA_STATUS_ERROR_INVALID_PARAMETER);
+        require(device_->set_frame_rate(Queue::Output, params.frame_rate_num, params.frame_rate_den),
+            "encoder OUTPUT S_PARM failed", VA_STATUS_ERROR_OPERATION_FAILED);
+        if (capture_frame_rate_)
+            require(device_->set_frame_rate(Queue::Capture, params.frame_rate_num, params.frame_rate_den),
+                "encoder CAPTURE S_PARM failed", VA_STATUS_ERROR_OPERATION_FAILED);
+        rate_num_ = params.frame_rate_num;
+        rate_den_ = params.frame_rate_den;
+        frame_us_ = std::max<uint64_t>(1, 1000000ull * rate_den_ / rate_num_);
+    }
     if (params.gop_size != applied_.gop_size) {
         set_control(V4L2_CID_MPEG_VIDEO_GOP_SIZE, gop_control(aligned_intra_period(params)), "gop size");
         applied_.gop_size = params.gop_size;
@@ -559,7 +576,8 @@ void EncoderSession::take_output_slot(Clock::time_point limit)
     }
 }
 
-EncodeTicket EncoderSession::submit(int dmabuf_fd, unsigned dmabuf_length, const EncodeParams& params)
+EncodeTicket EncoderSession::submit(int dmabuf_fd, unsigned dmabuf_length, const EncodeParams& params,
+    std::shared_ptr<StableBuffer> input_owner)
 {
     // A client often renders straight into the surface and only flushes: the
     // write is then pending in the DMA-BUF's reservation object, and the
@@ -645,6 +663,7 @@ EncodeTicket EncoderSession::submit(int dmabuf_fd, unsigned dmabuf_length, const
     submitted.force_idr = force_idr;
     submitted.dmabuf_fd = dmabuf_fd;
     submitted.dmabuf_length = dmabuf_length;
+    submitted.input_owner = std::move(input_owner);
     submitted.submitted_at = Clock::now();
 
     if (applied_.b_frames == 0) {

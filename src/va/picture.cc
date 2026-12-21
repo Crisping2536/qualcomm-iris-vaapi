@@ -123,6 +123,22 @@ void submit(DriverData& d, Context& c, Surface& s, const iris::codec::AccessUnit
     }
     s.failed = false;
     c.session->submit(au.bytes.data(), au.bytes.size(), target);
+    // Pre-exporting clients (Chrome's VaapiVideoDecoder) hand their cached
+    // DMA-BUF straight to the compositor after vaEndPicture without calling
+    // vaSyncSurface. When the kernel attaches an implicit write fence on
+    // DMABUF CAPTURE QBUF (capture_fence=Y), ensure the buffer is queued and
+    // fenced before returning so decoding overlaps with the next frame; on
+    // Copy sessions or stock kernels without capture_fence, settle the picture
+    // synchronously. Display-order sessions stay asynchronous so the
+    // firmware's reorder window does not stall every picture.
+    if (destination_surface.persistent_export && c.session->mode() == iris::SessionMode::DecodeOrder) {
+        try {
+            c.session->ensure_fenced_or_wait(target);
+        } catch (const iris::Error&) {
+            destination_surface.failed = true;
+            throw;
+        }
+    }
 }
 
 // The buffer that holds a surface's current pixels: a completed decode frame
@@ -974,6 +990,7 @@ VAStatus destroyContext(VADriverContextP ctx, VAContextID id)
                         s->owner = VA_INVALID_ID;
             }
             c->encode_session.reset();
+            c->enc_staging.clear();
             c->encoder.reset();
             return VA_STATUS_SUCCESS;
         }
@@ -1374,11 +1391,20 @@ VAStatus endPicture(VADriverContextP ctx, VAContextID id)
             // the requested geometry would move the chroma plane.
             coded_width = std::min(coded_width, s->width);
             coded_height = std::min(coded_height, s->height);
-            const iris::Layout expected = iris::stable_layout(s->fourcc, coded_width, coded_height);
-            if (expected.fourcc != pixels.layout.fourcc || expected.stride != pixels.layout.stride
-                || expected.storage_height != pixels.layout.storage_height) {
-                coded_width = s->width;
-                coded_height = s->height;
+            auto matches_encoder = [](const iris::Layout& actual, unsigned actual_size, const iris::Layout& want) {
+                return actual.fourcc == want.fourcc && actual.data_offset == 0 && actual.stride == want.stride
+                    && actual.chroma_offset() == want.chroma_offset() && actual_size >= want.size;
+            };
+            iris::Layout expected = iris::stable_layout(s->fourcc, coded_width, coded_height);
+            bool needs_staging = !matches_encoder(pixels.layout, pixels.size, expected);
+            if (needs_staging) {
+                const iris::Layout surface_expected = iris::stable_layout(s->fourcc, s->width, s->height);
+                if (matches_encoder(pixels.layout, pixels.size, surface_expected)) {
+                    coded_width = s->width;
+                    coded_height = s->height;
+                    expected = surface_expected;
+                    needs_staging = false;
+                }
             }
             c->enc_picture.surface_width = coded_width;
             c->enc_picture.surface_height = coded_height;
@@ -1400,12 +1426,38 @@ VAStatus endPicture(VADriverContextP ctx, VAContextID id)
                         && c->encode_session->config().height == coded_height,
                     "encode surface changed size", VA_STATUS_ERROR_INVALID_SURFACE);
             }
+            int input_fd = pixels.fd;
+            unsigned input_size = pixels.size;
+            std::shared_ptr<iris::StableBuffer> staged;
+            if (needs_staging) {
+                // Imported linear buffers whose pitch or chroma offset differs
+                // from the encoder's raw layout (e.g. freedreno's 4 KiB-aligned
+                // 1080p GBM NV12) cannot be queued directly without shifting
+                // chroma; stage into a reusable CAPTURE-layout buffer.
+                {
+                    std::lock_guard<std::recursive_mutex> lock(d.mutex);
+                    for (const auto& candidate : c->enc_staging) {
+                        if (candidate.use_count() == 1 && matches_encoder(candidate->layout(), candidate->size(), expected)) {
+                            staged = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (!staged) {
+                    staged = std::shared_ptr<iris::StableBuffer>(iris::allocate_stable(d.render_fd, expected));
+                    std::lock_guard<std::recursive_mutex> lock(d.mutex);
+                    c->enc_staging.push_back(staged);
+                }
+                iris::copy_linear_dmabuf(pixels.fd, pixels.layout, pixels.size, *staged);
+                input_fd = staged->fd();
+                input_size = staged->size();
+            }
             c->enc_frames++;
             // The surface's DMA-BUF has to outlive the submit: the firmware
             // reads it until it completes the picture. `s` holds it until the
-            // surface does.
+            // surface does, and `staged` keeps a staged buffer alive in Pending.
             const iris::EncodeTicket ticket
-                = c->encode_session->submit(pixels.fd, pixels.size, params);
+                = c->encode_session->submit(input_fd, input_size, params, std::move(staged));
             {
                 std::lock_guard<std::recursive_mutex> lock(d.mutex);
                 coded->payload.clear();

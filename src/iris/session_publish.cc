@@ -417,4 +417,64 @@ void Session::wait(const TargetPtr& target)
     require(!target->error, "target decode failed", VA_STATUS_ERROR_DECODING_ERROR);
 }
 
+void Session::ensure_fenced_or_wait(const TargetPtr& target)
+{
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!target->pending) {
+        require(!target->error, "target decode failed", VA_STATUS_ERROR_DECODING_ERROR);
+        return;
+    }
+    require(state_ != SessionState::Failed, "decoder session failed", VA_STATUS_ERROR_DECODING_ERROR);
+    if (pool_.capture_memory() != CaptureMemory::Import || !device_->capture_fence_supported()) {
+        lock.unlock();
+        wait(target);
+        return;
+    }
+
+    // With kernel capture_fence=Y, once this target's client DMA-BUF is QBUF'd
+    // into CAPTURE (pool_.capture_queued_for(token) > 0), the DMA-BUF's
+    // reservation object carries an implicit DMA_RESV_USAGE_WRITE fence that
+    // the kernel signals in iris_vb2_buffer_done(). Downstream readers
+    // (compositor / GL / Vulkan) wait on that fence automatically, so Chrome's
+    // decoder thread can return immediately while the VPU decodes this frame
+    // in parallel with the next submission.
+    //
+    // Note: if an earlier frame is still occupying the one-in-flight Import
+    // window, this waits only for that earlier frame to complete so this
+    // frame's DMA-BUF can be QBUF'd and fenced; it does NOT wait for this
+    // frame itself to finish decoding.
+    pump(0);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(sync_timeout_ms());
+    uint64_t seen_progress = progress_;
+    while (target->pending && pool_.capture_queued_for(target->token) == 0) {
+        require(state_ != SessionState::Failed, "decoder session failed", VA_STATUS_ERROR_DECODING_ERROR);
+        if (pool_.capture_memory() != CaptureMemory::Import) {
+            // DRC downgraded the pool to Mmap/Copy; no kernel write fence on
+            // the client's StableBuffer, so wait for Copy to finish.
+            lock.unlock();
+            wait(target);
+            return;
+        }
+        if (progress_ != seen_progress) {
+            seen_progress = progress_;
+            deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(sync_timeout_ms());
+        }
+        if (expired(deadline)) {
+            ++stats_.timeouts;
+            trace_("sync timeout token=%llu pending=%zu queued=%u held=%u action=fail",
+                static_cast<unsigned long long>(target->token), pending_.size(), pool_.capture_queued(),
+                pool_.capture_held());
+            forget_token(target->token);
+            target->pending = false;
+            target->error = true;
+            throw Error(VA_STATUS_ERROR_TIMEDOUT, "surface sync timeout");
+        }
+        lock.unlock();
+        device_->poll(POLLIN | POLLPRI, 5);
+        lock.lock();
+        pump(0);
+    }
+    require(!target->error, "target decode failed", VA_STATUS_ERROR_DECODING_ERROR);
+}
+
 } // namespace iris

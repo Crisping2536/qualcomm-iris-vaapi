@@ -77,7 +77,8 @@ public:
     // every picture: the firmware echoes it, and it stops producing access
     // units if the sequence ever goes backwards. A submitted picture is never
     // dropped; submit() blocks only when every input slot is still in use.
-    EncodeTicket submit(int dmabuf_fd, unsigned dmabuf_length, const EncodeParams& params);
+    EncodeTicket submit(int dmabuf_fd, unsigned dmabuf_length, const EncodeParams& params,
+        std::shared_ptr<StableBuffer> input_owner = {});
     // Take the access unit for `ticket`. Completions arrive in submission
     // order, so an earlier ticket is resolved on the way. Safe to call from
     // any thread, and safe for two threads to wait on two different tickets.
@@ -119,6 +120,10 @@ private:
         // wait() does not return before the picture is queued and coded.
         int dmabuf_fd = -1;
         unsigned dmabuf_length = 0;
+        // Optional owner when the input was staged into a driver buffer
+        // (e.g. an imported GBM buffer with a skewed chroma offset); keeps
+        // the DMA-BUF alive until this picture leaves pending_.
+        std::shared_ptr<StableBuffer> input_owner;
         // The timestamp the picture was queued with. The firmware echoes it
         // into the access unit, and it rises in queue order rather than in
         // ticket order, which is what the firmware checks.
@@ -181,6 +186,10 @@ private:
     // REQUEST_SYNC_FRAME capability). False means the intra period is the
     // only lever a requested IDR has.
     bool sync_frame_control_ = false;
+    // Older Iris kernels take the rate-control interval on CAPTURE as well as
+    // OUTPUT; newer ones reject S_PARM on CAPTURE with EINVAL. Probed once in
+    // configure() after setting OUTPUT first.
+    bool capture_frame_rate_ = false;
     // Zero when the module carries no ROI patch (0017).
     uint32_t roi_capacity_ = 0;
     // Later pictures without regions get zeros, so they do not inherit the

@@ -44,6 +44,9 @@ struct FakeConfig {
     // Off: a QC08C node whose sizeimage is the linear one — the session must
     // notice that the two layouts disagree instead of trusting the format.
     bool ubwc_sizeimage = true;
+    // Kernel has packaging/kernel/0018-* (capture_fence=Y): DMABUF CAPTURE
+    // QBUF attaches an implicit DMA_RESV_USAGE_WRITE fence.
+    bool capture_fence_supported = false;
 };
 
 class FakeDevice final : public Device {
@@ -124,6 +127,7 @@ public:
     // ----- Device -----
     std::string path() const override { return "/dev/fake-iris"; }
     int fd() const override { return -1; }
+    bool capture_fence_supported() const override { return config_.capture_fence_supported; }
     FormatInfo get_format(Queue queue) override;
     // What the driver would report, without logging the query.
     FormatInfo current_format(Queue queue);
@@ -152,11 +156,12 @@ public:
         unsigned bytesused, uint64_t timestamp_us, uint32_t flags) override;
     std::optional<Dequeued> dequeue_buffer(Queue queue) override;
     void stream(Queue queue, bool on) override;
-    void set_frame_rate(Queue queue, unsigned num, unsigned den) override
+    bool set_frame_rate(Queue queue, unsigned num, unsigned den) override
     {
         note("s_parm " + std::to_string(num) + "/" + std::to_string(den));
         frame_rate_ = { num, den };
         (void)queue;
+        return true;
     }
     void subscribe(uint32_t) override { }
     Event dequeue_event() override;

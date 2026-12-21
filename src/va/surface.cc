@@ -160,7 +160,8 @@ std::unique_ptr<iris::StableBuffer> import_stable(int fd, uint64_t allocation, c
     layout.height = height;
     layout.stride = planes.stride;
     layout.storage_height = planes.storage_height;
-    layout.data_offset = 0;
+    layout.chroma_skew = planes.chroma_skew;
+    layout.data_offset = planes.data_offset;
     layout.size = planes.size;
     layout.modifier = planes.modifier;
     layout.plane_count = planes.plane_count;

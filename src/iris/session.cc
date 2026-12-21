@@ -168,8 +168,9 @@ bool Session::import_compatible(const Layout& client, const Layout& capture)
                 return false;
         return true;
     }
-    return client.fourcc == capture.fourcc && client.stride == capture.stride
-        && client.chroma_offset() == capture.chroma_offset() && client.size >= capture.size;
+    return client.fourcc == capture.fourcc && client.data_offset == capture.data_offset
+        && client.stride == capture.stride && client.chroma_offset() == capture.chroma_offset()
+        && client.size >= capture.size;
 }
 
 // ---------------------------------------------------------------------------

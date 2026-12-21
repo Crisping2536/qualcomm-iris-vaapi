@@ -274,6 +274,10 @@ public:
 
     void copy(StableBuffer& destination, Frame& source) override
     {
+        if (!gpu_copy_aligned(source.layout()) || !gpu_copy_aligned(destination.layout())) {
+            cpu_fallback_->copy(destination, source);
+            return;
+        }
         run([&](GpuBlitter* blitter) { blitter->copy(destination, source); });
     }
 
@@ -299,6 +303,8 @@ private:
         wake_.notify_one();
         done.get();
     }
+
+    std::unique_ptr<CopyEngine> cpu_fallback_ = make_cpu_copy();
 
     std::mutex submit_mutex_;
     std::mutex mutex_;

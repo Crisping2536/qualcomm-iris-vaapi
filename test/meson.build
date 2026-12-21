@@ -390,6 +390,17 @@ va_gst_filter_test = executable(
              '-DVA_DRIVER_INIT_FUNC=' + va_driver_init_func])
 test('va-gst-filter', va_gst_filter_test)
 
+# Pre-exporting clients (Chrome) do not call vaSyncSurface after vaEndPicture:
+# verify decode-order persistent_export surfaces settle inside vaEndPicture
+# while Direct and DisplayOrder sessions remain asynchronous (issue #28).
+va_end_picture_sync_test = executable(
+  'va-end-picture-sync-test',
+  files('unit/va-end-picture-sync-test.cc', 'unit/fake_device.cc') + va_driver_sources,
+  dependencies: [iris_core_dep],
+  cpp_args: ['-Wall', '-Wextra', '-std=c++20',
+             '-DVA_DRIVER_INIT_FUNC=' + va_driver_init_func])
+test('va-end-picture-sync', va_end_picture_sync_test)
+
 # Hardware-independent regression guards for the browser-facing queue and
 # stable-export invariants. The integration probe above remains opt-in because
 # hosts without /dev/video nodes cannot execute it.

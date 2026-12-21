@@ -31,6 +31,11 @@ struct EncodeParams {
     uint32_t gop_size = 0; // 0 asks the firmware for intra only
     unsigned frame_rate_num = 30;
     unsigned frame_rate_den = 1;
+    // True when this picture explicitly carried VAEncMiscParameterTypeFrameRate.
+    // Lets apply_dynamic() update S_PARM mid-encode without mistaking the
+    // 30/1 default on a later picture (FFmpeg sends FrameRate on IDRs only)
+    // for a rate change.
+    bool frame_rate_set = false;
     // CQP only: the picture's QP, already combined with its slice delta.
     // < 0 when the client runs rate control instead.
     int qp = -1;

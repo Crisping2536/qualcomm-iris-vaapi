@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT
 //
 // Client-supplied surface memory: a DRM_PRIME_2 descriptor or a PRIME_1
-// buffer table, checked against the layout the VPU writes. Device-free, so
-// the rules can be tested without a node (docs/architecture.md §3.3).
+// buffer table. Device-free, so the rules can be tested without a node
+// (docs/architecture.md §3.3).
 //
-// The decoder writes the CAPTURE layout and nothing else: luma at the start
-// of the object, chroma exactly after the aligned luma rows, one pitch for
-// both planes. A client buffer with any other geometry would be decoded into
-// the wrong pixels instead of failing, so it is refused.
+// UBWC surfaces must match the kernel's four-plane Q08C layout exactly.
+// Linear NV12/P010/BGRA/RGBA surfaces may carry any valid single-object pitch
+// and plane offsets — including a chroma plane offset off the row grid
+// (Mesa's freedreno places 1080p NV12 chroma on the next 4 KiB page boundary).
+// Buffers matching the CAPTURE layout take zero-copy Import/encode; others
+// publish via Copy on decode and stage on encode.
 
 #pragma once
 
@@ -21,13 +23,15 @@ extern "C" {
 
 namespace iris {
 
-// Byte geometry of one NV12/P010 buffer in the Iris CAPTURE layout.
+// Byte geometry of one linear NV12/P010/RGB or compressed Q08C buffer.
 struct PlaneLayout {
     // QCOM_COMPRESSED for the four-plane QC08C layout.
     uint64_t modifier = 0;
+    unsigned data_offset = 0; // luma (or packed RGB) plane start in bytes
     unsigned stride = 0; // bytes per row, both planes (linear)
-    unsigned storage_height = 0; // luma rows before the chroma plane (linear)
-    unsigned chroma_offset = 0; // (linear)
+    unsigned storage_height = 0; // whole luma rows before the chroma plane (linear)
+    unsigned chroma_skew = 0; // bytes between the last whole row slot and chroma (linear)
+    unsigned chroma_offset = 0; // data_offset + stride * storage_height + chroma_skew (linear)
     unsigned size = 0; // whole allocation
     // Y meta, Y, UV meta, UV.
     struct Plane {
