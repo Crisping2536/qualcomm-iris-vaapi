@@ -60,16 +60,16 @@ if [ -n "$bad" ]; then
     fail "recorded hash does not match: $bad"
 fi
 
-# Only the seventeen patches may be listed, and every one of them must be.
-# 0001-0007 apply to sheng-7.2.6; 0008-0017 are the 7.3.4 set.
+# Only the eighteen patches may be listed, and every one of them must be.
+# 0001-0007 apply to sheng-7.2.6; 0008-0018 are the 7.3.4 set.
 listed=$(awk '{print $2}' "$sums")
-for name in 0001 0002 0003 0004 0005 0006 0007 0008 0009 0010 0011 0012 0013 0014 0015 0016 0017; do
+for name in 0001 0002 0003 0004 0005 0006 0007 0008 0009 0010 0011 0012 0013 0014 0015 0016 0017 0018; do
     printf '%s\n' "$listed" | grep -q "^$name-" \
         || fail "SHA256SUMS does not record $name"
 done
 count=$(printf '%s\n' "$listed" | grep -c '\.patch$' || true)
-[ "$count" -eq 17 ] \
-    || fail "SHA256SUMS must record exactly seventeen patches, found $count"
+[ "$count" -eq 18 ] \
+    || fail "SHA256SUMS must record exactly eighteen patches, found $count"
 for name in $(printf '%s\n' "$listed" | grep '\.patch$'); do
     [ -f "$kernel_dir/$name" ] || fail "SHA256SUMS records a file that is not there: $name"
 done
@@ -217,6 +217,18 @@ expect_marker "$kernel_dir/0017-7.3.4-encode-roi.patch" \
 expect_marker "$kernel_dir/0017-7.3.4-encode-roi.patch" \
     '+	u32 payload[2] = { HFI_MODE_METADATA, HFI_PROP_ROI_INFO };' 1
 
+# 0018 attaches a DMA_RESV_USAGE_WRITE fence to decoder DMABUF CAPTURE buffers
+# at QBUF and signals it on every completion/error/teardown path so no
+# unsignaled fence can ever leak.
+expect_marker "$kernel_dir/0018-7.3.4-capture-dmabuf-fence.patch" \
+    '+module_param(capture_fence, bool, 0444);' 1
+expect_marker "$kernel_dir/0018-7.3.4-capture-dmabuf-fence.patch" \
+    '+		dma_resv_add_fence(dbuf->resv, &cf->base, DMA_RESV_USAGE_WRITE);' 1
+expect_marker "$kernel_dir/0018-7.3.4-capture-dmabuf-fence.patch" \
+    '+	iris_buffer_attach_fence(inst, vb2, to_iris_buffer(vbuf));' 1
+expect_marker "$kernel_dir/0018-7.3.4-capture-dmabuf-fence.patch" \
+    '+	.buf_cleanup                    = iris_vb2_buf_cleanup,' 1
+
 # 0004's whole point is that the copy lands in the ERROR branch. Checking the
 # line order inside the hunk is what distinguishes that from a copy added to
 # the normal completion path, where the timestamp was already correct.
@@ -311,4 +323,4 @@ if [ "$failures" -ne 0 ]; then
     printf 'FAIL kernel patches: %d problem(s)\n' "$failures" >&2
     exit 1
 fi
-printf 'PASS kernel patches: seventeen files, recorded hashes, Iris-only paths\n'
+printf 'PASS kernel patches: eighteen files, recorded hashes, Iris-only paths\n'

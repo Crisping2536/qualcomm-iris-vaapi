@@ -2,15 +2,18 @@
 
 Two patch sets live here. 0001-0007 target `sheng-7.2.6`
 (`42f3b40c702a`): four qualified patches, plus three experimental ones.
-0008-0017 target `sheng-7.3.4` (`87ac0f2347eb`), whose in-tree driver already
+0008-0018 target `sheng-7.3.4` (`87ac0f2347eb`, and apply cleanly to
+`sheng-7.3.9`), whose in-tree driver already
 carries the request-sync-frame control and the stability fixes that 7.2.6
 needs patches for, so the 7.3.4 set is smaller. 0008-0009 are qualified;
 0010-0012 are drain and IRQ backports with one target run each, recorded in
 `TEST-RESULTS.md`. 0013 adds the encoder multi-slice controls, 0014 adds
 P010 input for HEVC Main 10 encode, 0015 is an MPEG-2 decode experiment,
 0016 allocates the decoder CAPTURE pool from system memory behind a module
-parameter, the 8K Direct experiment, and 0017 is the encoder ROI metadata
-experiment.
+parameter, the 8K Direct experiment, 0017 is the encoder ROI metadata
+experiment, and 0018 attaches an implicit DMA-BUF write fence to decoder
+DMABUF CAPTURE buffers at QBUF so pre-exporting clients such as Chrome can
+overlap decode and compositing without sampling stale frames.
 
 Only 0001-0004 make up the 7.2.6 module; on 7.3.4 the qualified set is
 0008-0009. `TEST-RESULTS.md` records the hardware evidence for the qualified
@@ -44,6 +47,7 @@ at runtime and degrades gracefully on stock kernels.
 | `0015-7.3.4-mpeg2-decode.patch` | this repository | Registers `V4L2_PIX_FMT_MPEG2` on the SM8550 decoder, maps it to HFI codec 6, and adds the MPEG-2 profile/level caps, port-settings-change list, output subscription and response mapping; internal buffers reuse the H.264 sizes | **Experimental.** Applies after 0014. The SM8550 firmware blob contains MPEG-2 decoder code and Qualcomm's platform data for this HFI generation lists the MPEG-2 tables, but the SM8550 vendor driver has no MPEG-2 codec, so the codec allow-list of this firmware build is unknown. **One target run 11-18: refused by the firmware.** The node enumerates `MPG2` and the profile/level controls appear, but opening a session with codec 6 raises `received system error of type 0x5000003`, the core goes to its error state and the firmware reloads; MPEG-2 is not enabled in this firmware build, and no codec, profile or format is claimed. TEST-RESULTS.md records the run. |
 | `0016-7.3.4-capture-sg.patch` | this repository | Adds a `capture_sg` module parameter that selects `vb2_dma_sg_memops` for the decoder's CAPTURE queue and takes the buffer's device address from the mapped scatter list at QBUF; the encoder queues, the OUTPUT queue and every internal buffer keep the contiguous allocator | **Experimental, one target run 11-19.** The video-codec node is behind the SMMU (it is in IOMMU group 9 at boot), so a CAPTURE frame does not have to be contiguous; with the parameter on, the 8K pool is no longer limited to the 384 MiB CMA budget. Built with 0008-0014 and `capture_sg=1`, the build-tree driver granted `pool=15 memory=mmap` at 7680x4320 and all four codecs decoded 30/30 framemd5-exact under Direct and Import; the 48-frame codec matrix and the encode gate (including the 8K lane) passed on the same boot (TEST-RESULTS.md, 8K). A CAPTURE buffer whose DMA mapping is not one segment is refused at QBUF, so a device tree without `iommus` cannot make the firmware write past the first address; a second boot with that guard (module `d65b745e…`) repeated the 8K run with `pool=15 memory=mmap`, Direct publication on all 30 H.264 frames, and Import 30/30 with `memory=import`. Default off: without the parameter the CAPTURE pool still comes from the contiguous carve-out and 8K publishes Copy. **Later runs 11-22 found the 8K drain edge this parameter does not fix.** A Direct target pins a CAPTURE slot per picture the client holds; at 8K the 720 MiB budget grants fifteen slots to a client that declares more, so the client can hold all of them and the drain has no buffer to carry the terminal LAST (`pending=0 queued=0 held=15 pool=15` for HEVC, `pending=1 queued=1 held=14 pool=15` for VP9). Copy at the same geometry drains all four codecs. The parameter stays experimental for that reason; the fourteen-session 1080p soak, which passed under it, is a separate result (TEST-RESULTS.md, 8K and concurrency). |
 | `0017-7.3.4-encode-roi.patch` | this repository, after the LKML ROI v10 series (iris half) | Adds a per-picture ROI delta-QP map to the encoder: a module-local `V4L2_CID_CODEC_BASE + 658` (`0x00990b92`) control shaped as a `V4L2_CTRL_TYPE_INTEGER` dynamic s32 array, `BUF_ROIMB_DELTAQP` metadata buffers carrying `HFI_PROP_ROI_INFO` (`0x03000173`), and the `HFI_CMD_DELIVERY_MODE` (`0x0100000A`) subscription made while the session starts; each control write fills the next free metadata buffer with s16 entries `BIT(11) | ((delta & 0x3f) << 4)`, rows aligned to 8 LCUs, and the buffer is attached to the next queued picture | **Experimental, one target run 11-19.** The upstream v10 series patches `v4l2-core` for `V4L2_CTRL_TYPE_S8` and a new control id; this port keeps the upstream id but uses the in-tree `V4L2_CTRL_TYPE_INTEGER` dynamic array, so only `qcom-iris.ko` changes. On the running 7.3.4 kernel (boot `79f5d3e1…`, module `1323d58a…`) the control appears on the encoder node; with the build-tree driver (artifact `e16dd8f9…`, source commit `6c216ba`) the s32 map reaches the module (`elems=8160` for 1920x1080 H.264, delta −31 at both ends), the delivery subscription returns success before the session starts, the metadata buffer is queued with its picture and completed by the firmware without an error, and the coded picture is **byte-identical** to the run without ROI — H.264 and HEVC, ROI on every picture at delta −31, under CBR and CQP alike (TEST-RESULTS.md, Encode). The firmware accepts the metadata and ignores its contents, so the driver advertises no ROI regions unless `V4L2_VA_ROI` is set. |
+| `0018-7.3.4-capture-dmabuf-fence.patch` | this repository | Allocates a per-instance `dma_fence` context and attaches a `DMA_RESV_USAGE_WRITE` fence to `vb2->planes[0].dbuf->resv` on decoder `VB2_MEMORY_DMABUF` CAPTURE `QBUF`, signalling it in `iris_vb2_buffer_done()` (normal and error paths), `iris_helper_buffers_done()`, QBUF error and `iris_vb2_buf_cleanup()`, behind read-only module parameter `capture_fence` (default true) | **Experimental, target run 12-21.** Without an implicit write fence on DMABUF CAPTURE buffers, pre-exporting clients such as Chrome (`VaapiVideoDecoder`) sample stale frames after seeks and at EOS unless userspace waits synchronously inside `vaEndPicture` (which reduces 4K60 2× throughput from ~120 fps to ~92 fps). With `capture_fence=Y` on `7.3.9-sm8550-full1+` (module `d8ed0a0d…`), bare V4L2 `poll(POLLIN)` on the DMA-BUF blocks after `QBUF` and signals in IRQ (~10.9 ms) without `DQBUF`, Chrome 4K60 H.264/HEVC 2× stays at full ~120 fps (`714–718` decoded frames in 6 s, p99 25.2 ms) while MSE seek+EOS reaches the final frame without stale frames, and the 4-codec matrix + 4K60 browser acceptance gate pass cleanly. Userspace detects `/sys/module/qcom_iris/parameters/capture_fence == Y` and falls back to synchronous waiting on kernels without it. |
 
 
 Patches 0010-0012 were in every module of the 11-19 `capture_sg` series
@@ -96,6 +100,9 @@ sh packaging/kernel/build-module.sh --source linux \
 # Experimental only: encoder ROI metadata, on top of the set above.
 sh packaging/kernel/build-module.sh --source linux \
     --patch 0008 --patch 0009 --patch 0013 --patch 0014 --patch 0017
+# Experimental only: implicit DMA-BUF write fence on decoder DMABUF CAPTURE QBUF.
+sh packaging/kernel/build-module.sh --source linux \
+    --patch 0008 --patch 0009 --patch 0018
 ```
 
 Load the 0016 module with `options qcom_iris capture_sg=1` (or
@@ -171,7 +178,7 @@ The `[5] optional kernel controls` section resolves both nodes by the
 `iris_driver` name and reports `display_delay`, `min_number_of_capture_buffers`,
 `force_key_frame` and the loop-filter controls.
 
-The sixteen patch files are kernel fragments targeting GPL-2.0-only sources under
+The eighteen patch files are kernel fragments targeting GPL-2.0-only sources under
 `drivers/media/platform/qcom/iris/`. They are not compiled into the MIT driver
 package, so they have no SPDX header of their own; the patched files keep the
 kernel's own identifier. `SHA256SUMS` pins each patch for the downstream
