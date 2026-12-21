@@ -38,24 +38,70 @@ Shape shape(uint32_t fourcc)
     return {};
 }
 
-// The pitch, row count and plane bytes both codecs' CAPTURE buffers use; the
-// checks every import shares. `luma` and `chroma` are the client's plane
-// pitches and byte offsets.
-void check_planes(const PlaneLayout& layout, const unsigned (&pitches)[2], const unsigned (&offsets)[2])
+void check_size(uint64_t min_size, uint64_t claimed, uint64_t allocation)
 {
-    require(pitches[0] == layout.stride && pitches[1] == layout.stride && offsets[0] == 0
-            && offsets[1] == layout.chroma_offset,
-        "the imported buffer must use the CAPTURE layout: luma at offset 0, chroma after the aligned rows, one pitch",
+    require(min_size <= 0xffffffffu && claimed <= 0xffffffffu, "imported surface is too large",
         VA_STATUS_ERROR_INVALID_PARAMETER);
+    require(claimed >= min_size, "the imported descriptor is smaller than its planes",
+        VA_STATUS_ERROR_INVALID_PARAMETER);
+    require(!allocation || (allocation >= min_size && allocation >= claimed),
+        "the imported DMA-BUF is smaller than its descriptor claims", VA_STATUS_ERROR_INVALID_PARAMETER);
 }
 
-void check_size(const PlaneLayout& layout, uint64_t claimed, uint64_t allocation)
+// Validate a single-object linear NV12/P010 layout. Accepts both the exact
+// Iris CAPTURE layout and general padded/page-aligned linear buffers (such as
+// freedreno's 4 KiB-aligned 1080p GBM NV12, where chroma sits off the row
+// grid). Import decode and direct encode still check exact CAPTURE alignment
+// before handing the fd to the VPU.
+PlaneLayout validate_linear_yuv(const Shape& s, unsigned width, unsigned height, const unsigned (&pitches)[2],
+    const unsigned (&offsets)[2], uint64_t claimed, uint64_t allocation)
 {
-    require(claimed >= layout.size, "the imported descriptor is smaller than its planes",
+    const uint64_t row_bytes = static_cast<uint64_t>((width + 1) & ~1u) * s.bytes_per_sample;
+    require(pitches[0] > 0 && pitches[0] == pitches[1] && pitches[0] >= row_bytes
+            && pitches[0] % s.bytes_per_sample == 0,
+        "imported luma and chroma planes must share a valid sample-aligned pitch",
         VA_STATUS_ERROR_INVALID_PARAMETER);
-    require(!allocation || (allocation >= layout.size && allocation >= claimed),
-        "the imported DMA-BUF is smaller than its descriptor claims", VA_STATUS_ERROR_INVALID_PARAMETER);
-    require(layout.size <= 0xffffffffu, "imported surface is too large", VA_STATUS_ERROR_INVALID_PARAMETER);
+    require(offsets[0] % s.bytes_per_sample == 0 && offsets[1] % (s.bytes_per_sample * 2u) == 0,
+        "imported plane offsets must be sample-aligned", VA_STATUS_ERROR_INVALID_PARAMETER);
+    const uint64_t luma_end = static_cast<uint64_t>(offsets[0]) + static_cast<uint64_t>(pitches[0]) * height;
+    require(offsets[1] >= luma_end, "imported chroma plane overlaps the luma plane",
+        VA_STATUS_ERROR_INVALID_PARAMETER);
+    const uint64_t luma_span = static_cast<uint64_t>(offsets[1]) - offsets[0];
+    const uint64_t storage_height = luma_span / pitches[0];
+    const uint64_t chroma_rows = (height + 1) / 2;
+    const uint64_t min_size = static_cast<uint64_t>(offsets[1]) + chroma_rows * pitches[0];
+    require(storage_height <= 0xffffffffu, "imported surface is too large", VA_STATUS_ERROR_INVALID_PARAMETER);
+    check_size(min_size, claimed, allocation);
+
+    PlaneLayout layout;
+    layout.modifier = DRM_FORMAT_MOD_LINEAR;
+    layout.data_offset = offsets[0];
+    layout.stride = pitches[0];
+    layout.storage_height = static_cast<unsigned>(storage_height);
+    layout.chroma_skew = static_cast<unsigned>(luma_span % pitches[0]);
+    layout.chroma_offset = offsets[1];
+    layout.size = static_cast<unsigned>(claimed);
+    return layout;
+}
+
+PlaneLayout validate_linear_packed(const Shape& s, unsigned width, unsigned height, unsigned pitch, unsigned offset,
+    uint64_t claimed, uint64_t allocation)
+{
+    const uint64_t row_bytes = static_cast<uint64_t>(width) * s.bytes_per_sample;
+    require(pitch >= row_bytes && pitch % s.bytes_per_sample == 0 && offset % s.bytes_per_sample == 0,
+        "imported packed layer must use a valid pixel-aligned pitch and offset",
+        VA_STATUS_ERROR_INVALID_PARAMETER);
+    const uint64_t min_size = static_cast<uint64_t>(offset) + static_cast<uint64_t>(pitch) * height;
+    check_size(min_size, claimed, allocation);
+
+    PlaneLayout layout;
+    layout.modifier = DRM_FORMAT_MOD_LINEAR;
+    layout.data_offset = offset;
+    layout.stride = pitch;
+    layout.storage_height = height;
+    layout.chroma_offset = static_cast<unsigned>(min_size);
+    layout.size = static_cast<unsigned>(claimed);
+    return layout;
 }
 
 unsigned align_up(unsigned value, unsigned alignment)
@@ -148,7 +194,7 @@ PlaneLayout validate_prime2(const VADRMPRIMESurfaceDescriptor& descriptor, unsig
                 "the UBWC layers must be the Q08C meta/luma planes at the kernel offsets",
                 VA_STATUS_ERROR_INVALID_PARAMETER);
         }
-        check_size(layout, descriptor.objects[0].size, allocation);
+        check_size(layout.size, descriptor.objects[0].size, allocation);
         return layout;
     }
 
@@ -159,11 +205,8 @@ PlaneLayout validate_prime2(const VADRMPRIMESurfaceDescriptor& descriptor, unsig
         require(descriptor.num_layers == 1 && descriptor.layers[0].drm_format == s.composed
                 && descriptor.layers[0].num_planes == 1 && !descriptor.layers[0].object_index[0],
             "the imported layer must be one packed BGRA/RGBA plane", VA_STATUS_ERROR_INVALID_PARAMETER);
-        const PlaneLayout layout = plane_layout(fourcc, width, height);
-        require(descriptor.layers[0].pitch[0] == layout.stride && descriptor.layers[0].offset[0] == 0,
-            "the packed layer must start at offset 0 with the aligned pitch", VA_STATUS_ERROR_INVALID_PARAMETER);
-        check_size(layout, descriptor.objects[0].size, allocation);
-        return layout;
+        return validate_linear_packed(s, width, height, descriptor.layers[0].pitch[0], descriptor.layers[0].offset[0],
+            descriptor.objects[0].size, allocation);
     }
     if (descriptor.num_layers == 1) {
         const auto& layer = descriptor.layers[0];
@@ -187,32 +230,37 @@ PlaneLayout validate_prime2(const VADRMPRIMESurfaceDescriptor& descriptor, unsig
         }
     }
 
-    const PlaneLayout layout = plane_layout(fourcc, width, height);
-    check_planes(layout, pitches, offsets);
-    check_size(layout, descriptor.objects[0].size, allocation);
-    return layout;
+    return validate_linear_yuv(s, width, height, pitches, offsets, descriptor.objects[0].size, allocation);
 }
 
 PlaneLayout validate_prime1(const VASurfaceAttribExternalBuffers& buffers, unsigned width, unsigned height,
     uint32_t fourcc, uint64_t allocation)
 {
+    const Shape s = shape(fourcc);
     require(buffers.pixel_format == fourcc && buffers.width == width && buffers.height == height,
         "the imported descriptor does not match the requested format and size", VA_STATUS_ERROR_INVALID_PARAMETER);
     require(buffers.num_buffers == 1 && buffers.buffers && buffers.buffers[0],
         "import requires exactly one DMA-BUF", VA_STATUS_ERROR_INVALID_PARAMETER);
     require(!(buffers.flags & VA_SURFACE_EXTBUF_DESC_ENABLE_TILING),
         "import requires a linear DMA-BUF", VA_STATUS_ERROR_INVALID_PARAMETER);
-    // PRIME_1 names the luma plane and, when the client fills the second
-    // entry, the chroma plane; both have to be where the CAPTURE layout puts
-    // them. A packed BGRA/RGBA surface has one plane and ignores the second.
-    const PlaneLayout layout = plane_layout(fourcc, width, height);
-    const bool single = layout.chroma_offset == layout.size;
-    require(buffers.pitches[0] == layout.stride && buffers.offsets[0] == 0
-            && (single || buffers.num_planes < 2 || buffers.offsets[1] == layout.chroma_offset),
-        "the imported buffer must use the CAPTURE layout: luma at offset 0, chroma after the aligned rows, one pitch",
-        VA_STATUS_ERROR_INVALID_PARAMETER);
-    check_size(layout, buffers.data_size, allocation);
-    return layout;
+    if (s.single_plane) {
+        return validate_linear_packed(
+            s, width, height, buffers.pitches[0], buffers.offsets[0], buffers.data_size, allocation);
+    }
+    unsigned pitches[2] = {
+        buffers.pitches[0],
+        buffers.num_planes >= 2 && buffers.pitches[1] ? buffers.pitches[1] : buffers.pitches[0],
+    };
+    unsigned offsets[2] = { buffers.offsets[0], 0 };
+    if (buffers.num_planes >= 2) {
+        offsets[1] = buffers.offsets[1];
+    } else {
+        const uint64_t aligned_rows = (height + 31u) & ~31u;
+        const uint64_t default_chroma = static_cast<uint64_t>(offsets[0]) + aligned_rows * pitches[0];
+        require(default_chroma <= 0xffffffffu, "imported surface is too large", VA_STATUS_ERROR_INVALID_PARAMETER);
+        offsets[1] = static_cast<unsigned>(default_chroma);
+    }
+    return validate_linear_yuv(s, width, height, pitches, offsets, buffers.data_size, allocation);
 }
 
 } // namespace iris

@@ -168,7 +168,13 @@ public:
             if (num && den) {
                 out.frame_rate_num = num;
                 out.frame_rate_den = den;
+                out.frame_rate_set = true;
+                frame_rate_num_ = num;
+                frame_rate_den_ = den;
             }
+        } else if (frame_rate_num_) {
+            out.frame_rate_num = frame_rate_num_;
+            out.frame_rate_den = frame_rate_den_;
         }
         const VAEncSliceParameterBufferHEVC* slice = picture.slices.empty()
             ? nullptr
@@ -354,6 +360,8 @@ private:
     // rate rather than the client's target.
     uint32_t bitrate_ = 0;
     uint32_t peak_bitrate_ = 0;
+    unsigned frame_rate_num_ = 0;
+    unsigned frame_rate_den_ = 0;
     unsigned intra_refresh_period_ = 0;
     unsigned temporal_layers_ = 0;
 };

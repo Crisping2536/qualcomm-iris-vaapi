@@ -87,6 +87,11 @@ public:
     // memory, so the system-memory budget applies.
     virtual bool capture_from_system() const { return false; }
 
+    // The driver's capture_fence module parameter: the kernel attaches an
+    // implicit DMA-BUF write fence (DMA_RESV_USAGE_WRITE) to every decoder
+    // DMABUF CAPTURE buffer at QBUF and signals it on completion/error.
+    virtual bool capture_fence_supported() const { return false; }
+
     // The first entry of the node's devicetree `compatible` list, which names
     // the SoC's Iris block ("qcom,sm8550-iris"). Empty when the node has no
     // readable devicetree identity.
@@ -135,10 +140,11 @@ public:
     // Streaming and commands.
     virtual void stream(Queue queue, bool on) = 0;
     // Encoder only. `num`/`den` are the frame rate in frames per second;
-    // V4L2 stores the inverse, a per-frame interval. CAPTURE sets the rate
-    // the firmware rates against; OUTPUT sets the operating rate, which only
-    // affects power and clocking.
-    virtual void set_frame_rate(Queue queue, unsigned num, unsigned den) = 0;
+    // V4L2 stores the inverse, a per-frame interval. OUTPUT sets the frame
+    // interval per the V4L2 stateful encoder contract; CAPTURE is set only on
+    // older Iris kernels that keep a separate coded interval and returns false
+    // when the node rejects S_PARM on that queue with EINVAL/ENOTTY.
+    virtual bool set_frame_rate(Queue queue, unsigned num, unsigned den) = 0;
     virtual void subscribe(uint32_t event_type) = 0;
     virtual Event dequeue_event() = 0;
     // Returns false on EBUSY (retryable), true on success, throws otherwise.

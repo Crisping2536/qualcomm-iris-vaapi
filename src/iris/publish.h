@@ -37,6 +37,16 @@ std::unique_ptr<CopyEngine> make_cpu_copy();
 // back to the CPU engine.
 std::unique_ptr<CopyEngine> make_gpu_copy(int render_fd);
 
+// Adreno linear RGBA8 EGLImage import requires 64-byte alignment on pitch,
+// luma offset and chroma offset; below that Mesa either refuses the import or
+// blits at the wrong address. Misaligned buffers fall back to CPU copy.
+bool gpu_copy_aligned(const Layout& layout);
+
+// Copy the visible NV12/P010 planes from a linear DMA-BUF into `destination`
+// on the CPU (used to stage imported surfaces whose layout differs from the
+// encoder's raw port layout, e.g. page-aligned GBM buffers with chroma_skew).
+void copy_linear_dmabuf(int source_fd, const Layout& from, unsigned source_size, StableBuffer& destination);
+
 // A CopyEngine that picks its backend on the first copy. Initialising EGL
 // costs about 0.1 s on SM8550, and a client that publishes Direct or Import
 // never copies: with this engine vaCreateContext pays nothing and the first

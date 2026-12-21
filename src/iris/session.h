@@ -169,6 +169,15 @@ public:
     // giving up. Throws Error(TIMEDOUT / DECODING_ERROR).
     void wait(const TargetPtr& target);
 
+    // Block until `target` is safe for a pre-exporting client (Chrome) that
+    // hands its cached DMA-BUF to the compositor without calling vaSyncSurface.
+    // When the kernel attaches an implicit write fence on DMABUF CAPTURE QBUF
+    // (capture_fence=Y) and this session uses Import memory, returns as soon as
+    // `target`'s buffer has been QBUF'd into CAPTURE (so its DMA-BUF carries an
+    // active write fence while the VPU finishes decoding asynchronously). On
+    // Copy sessions or kernels without capture_fence, falls back to wait().
+    void ensure_fenced_or_wait(const TargetPtr& target);
+
     // The caller is about to reuse `target` for a new picture (beginPicture)
     // or destroy it. Releases the held frame and invalidates a still-pending
     // token so a late completion is dropped, never published.

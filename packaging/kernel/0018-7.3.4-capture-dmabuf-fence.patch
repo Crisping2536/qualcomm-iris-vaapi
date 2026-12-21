@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xinyang <xinyang@localhost>
+Date: Mon, 21 Dec 2026 20:00:00 +0800
+Subject: [PATCH] media: iris: attach DMA-BUF implicit write fences on decoder CAPTURE QBUF (7.3.4)
+
+When userspace imports client-owned DMA-BUFs into the decoder CAPTURE queue
+(V4L2_MEMORY_DMABUF), vb2 does not attach a dma_fence to the buffer's
+dma_resv object. A compositor or GPU consumer (such as Chromium's
+VaapiVideoDecoder, which hands surfaces to Viz right after vaEndPicture
+without calling vaSyncSurface) can therefore sample the DMA-BUF before the
+VPU has finished writing the decoded frame, showing stale pixels after a
+seek or at end of stream.
+
+Allocate a per-instance dma_fence context and, on decoder DMABUF CAPTURE
+QBUF, attach a DMA_RESV_USAGE_WRITE fence to vb2->planes[0].dbuf->resv.
+Signal and release the fence in iris_vb2_buffer_done() (both normal and
+error paths), in iris_helper_buffers_done() (STREAMOFF / start_streaming
+error rollback), on QBUF error, and in buf_cleanup so no unsignaled fence
+can ever leak.
+
+Gate the behaviour behind a read-only module parameter `capture_fence`
+(default true) so userspace can detect kernel fence support via
+/sys/module/qcom_iris/parameters/capture_fence and fall back to
+synchronous vaEndPicture waiting on kernels without it.
+---
+--- a/drivers/media/platform/qcom/iris/iris_buffer.c
++++ b/drivers/media/platform/qcom/iris/iris_buffer.c
+@@ -3,6 +3,10 @@
+  * Copyright (c) 2022-2024 Qualcomm Innovation Center, Inc. All rights reserved.
+  */
+ 
++#include <linux/dma-buf.h>
++#include <linux/dma-resv.h>
++#include <linux/moduleparam.h>
++#include <linux/slab.h>
+ #include <media/v4l2-event.h>
+ #include <media/v4l2-mem2mem.h>
+ 
+@@ -870,6 +874,85 @@
+ 	vbuf->timecode = inst->tss[inst->metadata_idx].tc;
+ }
+
++static bool capture_fence = true;
++module_param(capture_fence, bool, 0444);
++MODULE_PARM_DESC(capture_fence,
++		 "Attach implicit DMA-BUF write fences to decoder DMABUF CAPTURE buffers (default: true)");
++
++struct iris_capture_fence {
++	struct dma_fence base;
++	spinlock_t lock;
++};
++
++static const char *iris_capture_fence_driver_name(struct dma_fence *fence)
++{
++	return "qcom-iris";
++}
++
++static const char *iris_capture_fence_timeline_name(struct dma_fence *fence)
++{
++	return "iris-capture";
++}
++
++static const struct dma_fence_ops iris_capture_fence_ops = {
++	.get_driver_name = iris_capture_fence_driver_name,
++	.get_timeline_name = iris_capture_fence_timeline_name,
++};
++
++void iris_buffer_signal_fence(struct iris_buffer *buf)
++{
++	struct dma_fence *fence;
++
++	if (!buf || !buf->fence)
++		return;
++
++	fence = buf->fence;
++	buf->fence = NULL;
++	dma_fence_signal(fence);
++	dma_fence_put(fence);
++}
++
++void iris_buffer_attach_fence(struct iris_inst *inst, struct vb2_buffer *vb2,
++			      struct iris_buffer *buf)
++{
++	struct iris_capture_fence *cf;
++	struct dma_buf *dbuf;
++	int ret;
++
++	if (!capture_fence || inst->domain != DECODER ||
++	    !V4L2_TYPE_IS_CAPTURE(vb2->vb2_queue->type) ||
++	    vb2->vb2_queue->memory != VB2_MEMORY_DMABUF)
++		return;
++
++	iris_buffer_signal_fence(buf);
++
++	dbuf = vb2->planes[0].dbuf;
++	if (!dbuf || !dbuf->resv)
++		return;
++
++	cf = kzalloc(sizeof(*cf), GFP_KERNEL);
++	if (!cf)
++		return;
++
++	spin_lock_init(&cf->lock);
++	dma_fence_init(&cf->base, &iris_capture_fence_ops, &cf->lock,
++		       inst->fence_context, ++inst->fence_seqno);
++
++	dma_resv_lock(dbuf->resv, NULL);
++	ret = dma_resv_reserve_fences(dbuf->resv, 1);
++	if (!ret)
++		dma_resv_add_fence(dbuf->resv, &cf->base, DMA_RESV_USAGE_WRITE);
++	dma_resv_unlock(dbuf->resv);
++
++	if (ret) {
++		dma_fence_signal(&cf->base);
++		dma_fence_put(&cf->base);
++		return;
++	}
++
++	buf->fence = &cf->base;
++}
++
+ int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf)
+ {
+ 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
+@@ -916,6 +999,7 @@
+ 		vb2_set_plane_payload(vb2, 0, 0);
+ 		/* Allow userspace to associate the error with the input frame. */
+ 		vb2->timestamp = buf->timestamp;
++		iris_buffer_signal_fence(to_iris_buffer(vbuf));
+ 		v4l2_m2m_buf_done(vbuf, state);
+ 		return 0;
+ 	}
+@@ -930,6 +1014,7 @@
+ 
+ 	state = VB2_BUF_STATE_DONE;
+ 	vb2->timestamp = buf->timestamp;
++	iris_buffer_signal_fence(to_iris_buffer(vbuf));
+ 	v4l2_m2m_buf_done(vbuf, state);
+ 
+ 	return 0;
+--- a/drivers/media/platform/qcom/iris/iris_buffer.h
++++ b/drivers/media/platform/qcom/iris/iris_buffer.h
+@@ -6,6 +6,7 @@
+ #ifndef __IRIS_BUFFER_H__
+ #define __IRIS_BUFFER_H__
+ 
++#include <linux/dma-fence.h>
+ #include <media/videobuf2-v4l2.h>
+ 
+ struct iris_inst;
+@@ -99,6 +100,7 @@
+ 	u32				flags; /* V4L2_BUF_FLAG_* */
+ 	u64				timestamp;
+ 	enum iris_buffer_attributes	attr;
++	struct dma_fence		*fence;
+ };
+ 
+ struct iris_buffers {
+@@ -120,6 +122,9 @@
+ int iris_queue_buffer(struct iris_inst *inst, struct iris_buffer *buf);
+ int iris_queue_deferred_buffers(struct iris_inst *inst, enum iris_buffer_type buf_type);
+ int iris_vb2_buffer_done(struct iris_inst *inst, struct iris_buffer *buf);
++void iris_buffer_attach_fence(struct iris_inst *inst, struct vb2_buffer *vb2,
++			      struct iris_buffer *buf);
++void iris_buffer_signal_fence(struct iris_buffer *buf);
+ void iris_vb2_queue_error(struct iris_inst *inst);
+ 
+ #endif
+--- a/drivers/media/platform/qcom/iris/iris_instance.h
++++ b/drivers/media/platform/qcom/iris/iris_instance.h
+@@ -129,6 +129,8 @@
+ 	u32				enc_scale_height;
+ 	u32				hfi_layer_type;
+ 	u32				hfi_layer_count;
++	u64				fence_context;
++	u64				fence_seqno;
+ };
+ 
+ #endif
+--- a/drivers/media/platform/qcom/iris/iris_utils.c
++++ b/drivers/media/platform/qcom/iris/iris_utils.c
+@@ -62,8 +62,10 @@
+ 		while ((buf = v4l2_m2m_src_buf_remove(m2m_ctx)))
+ 			v4l2_m2m_buf_done(buf, state);
+ 	} else if (V4L2_TYPE_IS_CAPTURE(type)) {
+-		while ((buf = v4l2_m2m_dst_buf_remove(m2m_ctx)))
++		while ((buf = v4l2_m2m_dst_buf_remove(m2m_ctx))) {
++			iris_buffer_signal_fence(to_iris_buffer(buf));
+ 			v4l2_m2m_buf_done(buf, state);
++		}
+ 	}
+ }
+ 
+--- a/drivers/media/platform/qcom/iris/iris_vb2.c
++++ b/drivers/media/platform/qcom/iris/iris_vb2.c
+@@ -99,6 +99,13 @@
+ 	return 0;
+ }
+ 
++void iris_vb2_buf_cleanup(struct vb2_buffer *vb2)
++{
++	struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(vb2);
++
++	iris_buffer_signal_fence(to_iris_buffer(vbuf));
++}
++
+ int iris_vb2_queue_setup(struct vb2_queue *q,
+ 			 unsigned int *num_buffers, unsigned int *num_planes,
+ 			 unsigned int sizes[], struct device *alloc_devs[])
+@@ -333,6 +340,7 @@
+ 		}
+ 	}
+ 
++	iris_buffer_attach_fence(inst, vb2, to_iris_buffer(vbuf));
+ 	v4l2_m2m_buf_queue(m2m_ctx, vbuf);
+ 
+ 	if (inst->domain == DECODER)
+@@ -342,6 +350,7 @@
+ 
+ exit:
+ 	if (ret) {
++		iris_buffer_signal_fence(to_iris_buffer(vbuf));
+ 		iris_inst_change_state(inst, IRIS_INST_ERROR);
+ 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+ 	}
+--- a/drivers/media/platform/qcom/iris/iris_vb2.h
++++ b/drivers/media/platform/qcom/iris/iris_vb2.h
+@@ -7,6 +7,7 @@
+ #define __IRIS_VB2_H__
+ 
+ int iris_vb2_buf_init(struct vb2_buffer *vb2);
++void iris_vb2_buf_cleanup(struct vb2_buffer *vb2);
+ int iris_vb2_queue_setup(struct vb2_queue *q,
+ 			 unsigned int *num_buffers, unsigned int *num_planes,
+ 			 unsigned int sizes[], struct device *alloc_devs[]);
+--- a/drivers/media/platform/qcom/iris/iris_vidc.c
++++ b/drivers/media/platform/qcom/iris/iris_vidc.c
+@@ -189,6 +189,7 @@
+ 
+ 	mutex_init(&inst->lock);
+ 	mutex_init(&inst->ctx_q_lock);
++	inst->fence_context = dma_fence_context_alloc(1);
+ 
+ 	INIT_LIST_HEAD(&inst->buffers[BUF_BIN].list);
+ 	INIT_LIST_HEAD(&inst->buffers[BUF_ARP].list);
+@@ -672,6 +673,7 @@
+ 
+ static const struct vb2_ops iris_vb2_ops = {
+ 	.buf_init                       = iris_vb2_buf_init,
++	.buf_cleanup                    = iris_vb2_buf_cleanup,
+ 	.queue_setup                    = iris_vb2_queue_setup,
+ 	.start_streaming                = iris_vb2_start_streaming,
+ 	.stop_streaming                 = iris_vb2_stop_streaming,
+-- 
+2.56.0

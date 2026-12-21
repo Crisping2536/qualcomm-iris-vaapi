@@ -1064,6 +1064,41 @@ void test_import_rejected_on_layout_mismatch()
     CHECK(!h.session->supports_import());
     h.session->wait(ta);
     CHECK(ta->completed && ta->publish == Publish::Copy);
+
+    // Off-row-grid chroma (freedreno 1080p page-aligned GBM) and non-zero luma
+    // offset must also reject Import and fall back to Copy.
+    {
+        Harness h2;
+        Layout skewed = capture_layout_of({});
+        skewed.height = 1080;
+        skewed.storage_height = 1081;
+        skewed.chroma_skew = 1152;
+        skewed.size = skewed.chroma_offset() + skewed.stride * 540;
+        ClientBuffer b(skewed);
+        auto tb = make_target();
+        tb->publish = Publish::Import;
+        tb->destination = b.stable.get();
+        h2.submit(tb);
+        CHECK(h2.session->capture_memory() == CaptureMemory::Mmap);
+        CHECK(!h2.session->supports_import());
+        h2.session->wait(tb);
+        CHECK(tb->completed && tb->publish == Publish::Copy);
+    }
+    {
+        Harness h3;
+        Layout shifted = capture_layout_of({});
+        shifted.data_offset = 4096;
+        shifted.size += 4096;
+        ClientBuffer c(shifted);
+        auto tc = make_target();
+        tc->publish = Publish::Import;
+        tc->destination = c.stable.get();
+        h3.submit(tc);
+        CHECK(h3.session->capture_memory() == CaptureMemory::Mmap);
+        CHECK(!h3.session->supports_import());
+        h3.session->wait(tc);
+        CHECK(tc->completed && tc->publish == Publish::Copy);
+    }
 }
 
 void test_import_drain_lends_scratch_for_last()

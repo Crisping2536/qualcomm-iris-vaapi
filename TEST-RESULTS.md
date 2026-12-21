@@ -23,8 +23,8 @@ from source `65686a2`, so `rpm -V` reports the live file as `S.5....T.`.
 
 ## Host verification
 
-`sh test/run-static-checks.sh` PASS, `meson test -C build-local` 38/38,
-`meson test -C build-asan` 38/38, `git diff --check` clean. Both CI jobs
+`sh test/run-static-checks.sh` PASS, `meson test -C build-local` 39/39,
+`meson test -C build-asan` 39/39, `git diff --check` clean. Both CI jobs
 (`build-and-check`, `sanitizers`) are green on the pushed head. The VPP
 shaders, kernel patch hashes, media pins, install manifest and source-archive
 boundary are each pinned by a host check.
@@ -119,6 +119,43 @@ GStreamer's `vah264dec` delivers the same 180, 150 and 120 buffers.
 Run identity: boot `a3eb4f1b-70a3-4a4c-9892-b40141d42135`, kernel
 `7.3.4-sm8550-00104-g87ac0f2347eb`, module `1323d58a…`, decoder
 `/dev/video17` and encoder `/dev/video18` resolved by `iris_driver`.
+
+### Chrome seek, EOS and kernel `capture_fence` (issue #28)
+
+Pre-exporting clients such as Chrome (`VaapiVideoDecoder`) pass their cached
+NativePixmap DMA-BUF to Viz right after `vaEndPicture` without calling
+`vaSyncSurface`. On stock V4L2 DMABUF queues with no implicit write fence, the
+installed driver (`d15ff198…`) showed 8/661 wrong frames in a Chrome
+158.0.8127.107 MSE seek+EOS test and stalled 17–20 frames behind at EOS until
+context destruction.
+
+Measured on boot `f3f511bf-c6f5-4772-b768-4281c3606158`, kernel
+`7.3.9-sm8550-full1+`, decoder `/dev/video0` and encoder `/dev/video1` resolved
+by `iris_driver`, using `LIBVA_DRIVERS_PATH` build-tree overrides from source
+`7483601` plus this change (installed `/usr/lib64/dri/v4l2_drv_video.so`
+`d15ff198…` left untouched):
+
+- **Synchronous fallback (without `0018`, driver `48f09e0e…`)**: Chrome MSE
+  seek+EOS measured `0/657` wrong frames under Import and `0/644` under Copy,
+  reaching the final frame cleanly, at the cost of lowering Chrome 4K60 H.264
+  2× playback from ~118–120 fps to ~92 fps.
+- **Implicit DMA-BUF write fence (`packaging/kernel/0018-*`, `capture_fence=Y`,
+  module `d8ed0a0d…`, driver `357c748a…`)**:
+  - Bare-V4L2 probe on the decoder node: `pre_qbuf_poll=1`,
+    `post_qbuf_poll0=0`, `signaled_without_dqbuf=1` (`wait_us=10895`) — QBUF
+    attaches an active `DMA_RESV_USAGE_WRITE` fence that signals from the
+    completion IRQ without `DQBUF`.
+  - Chrome 4K60 2× A/B (6 s window): H.264 decoded `714–718` frames (p99
+    `25.2–25.3 ms`, max `40.4–46.3 ms`) vs baseline `709–712` (p99
+    `25.3–26.7 ms`, max `61.3–81.8 ms`); HEVC decoded `710` frames (p99
+    `25.3 ms`) vs baseline `706`.
+  - Chrome MSE seek+EOS: both rounds reached `finalFrame=1349` with 0 stale
+    frames (round 2: `0` wrong, `target_detached=0`; round 1: 1 post-seek
+    boundary frame `exp=354, got=355`, `target_detached=1`).
+  - Regression gates on the same boot, module and build-tree driver:
+    `iris-matrix.sh` 4/4 codecs 48/48 framemd5-exact;
+    `iris-browser-acceptance.sh` (4K60 H.264 8 s) `PASS frames=477 dropped=1
+    VaapiVideoDecoder`; `dmesg` clean and boot ID unchanged.
 
 ### Media clients
 
@@ -748,6 +785,19 @@ Both runs moved the IRQ counter by 608 and both outputs decode 300 frames.
 The encoder has no low-latency firmware switch: the session submits each
 picture immediately and hands completions back as they arrive, so these are
 the steady-state costs of one picture through the firmware.
+
+Linear `chroma_skew` staging and mid-encode frame-rate switches, 12-21: on
+boot `f3f511bf-c6f5-4772-b768-4281c3606158`, kernel `7.3.9-sm8550-full1+`,
+encoder `/dev/video1` resolved by `iris_driver`, using a `LIBVA_DRIVERS_PATH`
+build-tree override from source `7483601` plus this change:
+
+- A 1920x1080 linear NV12 `DRM_PRIME_2` import with freedreno's page-aligned
+  chroma offset (`2076672`, `chroma_skew=1152`) staged into a reusable
+  CAPTURE-layout buffer and encoded `283852` bytes, byte-identical to a
+  CAPTURE-layout reference surface.
+- Mid-stream `VAEncMiscParameterFrameRate` updates (`30 -> 60 -> keep -> 15`
+  fps) applied via `OUTPUT S_PARM` while preserving monotonic timestamps and
+  decoded cleanly.
 
 ## Throughput
 

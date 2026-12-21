@@ -328,12 +328,23 @@ public:
 
     void stream(iris::Queue, bool) override { }
 
-    void set_frame_rate(iris::Queue, unsigned num, unsigned den) override
+    bool set_frame_rate(iris::Queue queue, unsigned num, unsigned den) override
     {
+        s_parm_calls_.push_back({ queue, num, den });
+        if (queue == iris::Queue::Capture && reject_capture_parm_)
+            return false;
         frame_rate_num_ = num;
         frame_rate_den_ = den;
+        return true;
     }
 
+    struct SParmCall {
+        iris::Queue queue;
+        unsigned num;
+        unsigned den;
+    };
+    void set_reject_capture_parm(bool reject) { reject_capture_parm_ = reject; }
+    const std::vector<SParmCall>& s_parm_calls() const { return s_parm_calls_; }
     const std::vector<uint64_t>& timestamps() const { return timestamps_; }
     const std::vector<int32_t>& gop_at_queue() const { return gop_at_queue_; }
     unsigned frame_rate_num() const { return frame_rate_num_; }
@@ -383,6 +394,8 @@ private:
     unsigned crop_width_ = 0, crop_height_ = 0;
     unsigned output_count_ = 0;
     unsigned frame_rate_num_ = 0, frame_rate_den_ = 0;
+    bool reject_capture_parm_ = false;
+    std::vector<SParmCall> s_parm_calls_;
     // Pictures whose access unit is withheld until release().
     unsigned hold_ = 0;
     unsigned withheld_ = 0;
@@ -1233,6 +1246,122 @@ void test_roi_controls()
     session.finish();
 }
 
+void test_dynamic_frame_rate_and_output_first_sparm()
+{
+    // Case 1: kernel accepts both OUTPUT and CAPTURE S_PARM; OUTPUT must go first,
+    // and dynamic fps changes mid-stream update both queues while keeping
+    // timestamps strictly rising.
+    {
+        auto node = std::make_unique<FakeEncoderNode>(true);
+        FakeEncoderNode* raw = node.get();
+        iris::EncodeConfig config;
+        config.codec = V4L2_PIX_FMT_H264;
+        config.width = 1920;
+        config.height = 1080;
+        iris::EncoderSession session(std::move(node), config, iris::Options {}, iris::Trace(false));
+
+        iris::EncodeParams first = params(0, 0, 0);
+        first.frame_rate_num = 30;
+        first.frame_rate_den = 1;
+        first.frame_rate_set = true;
+        check(status_of([&] { session.configure(first, 1920, 1080); }) == -1, "30 fps configures");
+        check(raw->s_parm_calls().size() == 2 && raw->s_parm_calls()[0].queue == iris::Queue::Output
+                && raw->s_parm_calls()[1].queue == iris::Queue::Capture,
+            "S_PARM sets OUTPUT before CAPTURE");
+
+        const int fd = dmabuf();
+        check(fd >= 0, "memfd for dynamic fps test");
+        check(session.encode(fd, kCaptureSlot, first).bytes.size() == kPayload, "first picture at 30 fps");
+
+        // Picture without frame_rate_set leaves S_PARM alone even with default 30/1.
+        iris::EncodeParams change = p_params(kReconstruction, kReconstruction + 1);
+        change.frame_rate_num = 60;
+        change.frame_rate_den = 1;
+        change.frame_rate_set = true;
+        check(session.encode(fd, kCaptureSlot, change).bytes.size() == kPayload, "mid-stream switch to 60 fps");
+        check(raw->s_parm_calls().size() == 4 && raw->s_parm_calls()[2].queue == iris::Queue::Output
+                && raw->s_parm_calls()[2].num == 60 && raw->s_parm_calls()[3].queue == iris::Queue::Capture
+                && raw->s_parm_calls()[3].num == 60,
+            "mid-stream fps change updates OUTPUT then CAPTURE");
+
+        iris::EncodeParams implicit = p_params(kReconstruction + 1, kReconstruction + 2);
+        // Default frame_rate_num = 30, frame_rate_set = false: must not revert to 30 fps.
+        check(session.encode(fd, kCaptureSlot, implicit).bytes.size() == kPayload, "implicit picture keeps 60 fps");
+        check(raw->s_parm_calls().size() == 4 && raw->frame_rate_num() == 60,
+            "picture without FrameRate misc does not revert S_PARM");
+
+        iris::EncodeParams slower = p_params(kReconstruction + 2, kReconstruction + 3);
+        slower.frame_rate_num = 15;
+        slower.frame_rate_den = 1;
+        slower.frame_rate_set = true;
+        check(session.encode(fd, kCaptureSlot, slower).bytes.size() == kPayload, "mid-stream switch to 15 fps");
+        check(raw->s_parm_calls().size() == 6 && raw->frame_rate_num() == 15, "rate switches down to 15 fps");
+
+        const auto& ts = raw->timestamps();
+        check(ts.size() == 4 && ts[1] > ts[0] && ts[2] > ts[1] && ts[3] > ts[2],
+            "timestamps rise strictly across dynamic fps changes");
+        session.finish();
+    }
+
+    // Case 2: newer Iris kernel rejects CAPTURE S_PARM with EINVAL; OUTPUT succeeds
+    // and dynamic fps changes only touch OUTPUT.
+    {
+        auto node = std::make_unique<FakeEncoderNode>(true);
+        node->set_reject_capture_parm(true);
+        FakeEncoderNode* raw = node.get();
+        iris::EncodeConfig config;
+        config.codec = V4L2_PIX_FMT_H264;
+        config.width = 1920;
+        config.height = 1080;
+        iris::EncoderSession session(std::move(node), config, iris::Options {}, iris::Trace(false));
+
+        iris::EncodeParams first = params(0, 0, 0);
+        first.frame_rate_num = 30;
+        first.frame_rate_den = 1;
+        check(status_of([&] { session.configure(first, 1920, 1080); }) == -1,
+            "configure tolerates rejected CAPTURE S_PARM");
+        const int fd = dmabuf();
+        check(session.encode(fd, kCaptureSlot, first).bytes.size() == kPayload, "encodes without CAPTURE S_PARM");
+
+        iris::EncodeParams faster = p_params(kReconstruction, kReconstruction + 1);
+        faster.frame_rate_num = 60;
+        faster.frame_rate_den = 1;
+        faster.frame_rate_set = true;
+        check(session.encode(fd, kCaptureSlot, faster).bytes.size() == kPayload,
+            "dynamic fps works without CAPTURE S_PARM");
+        check(raw->s_parm_calls().size() == 3 && raw->s_parm_calls()[2].queue == iris::Queue::Output
+                && raw->s_parm_calls()[2].num == 60,
+            "dynamic fps writes only OUTPUT once CAPTURE S_PARM was declined");
+        session.finish();
+    }
+}
+
+void test_staged_input_owner_lifetime()
+{
+    auto node = std::make_unique<FakeEncoderNode>(true);
+    node->hold_completions();
+    FakeEncoderNode* raw = node.get();
+    iris::EncodeConfig config;
+    config.codec = V4L2_PIX_FMT_H264;
+    config.width = 1920;
+    config.height = 1080;
+    iris::EncoderSession session(std::move(node), config, iris::Options {}, iris::Trace(false));
+    check(status_of([&] { session.configure(params(0, 0, 0), 1920, 1080); }) == -1, "configure");
+
+    const int fd = memfd_create("staged-owner", MFD_CLOEXEC);
+    check(fd >= 0 && ftruncate(fd, 4096) == 0, "memfd for staged owner");
+    auto owner = std::make_shared<iris::StableBuffer>(
+        fd, 4096, iris::MemoryOrigin::DmaHeap, iris::stable_layout(VA_FOURCC_NV12, 64, 64));
+    std::weak_ptr<iris::StableBuffer> weak = owner;
+    const iris::EncodeTicket ticket = session.submit(owner->fd(), owner->size(), params(0, 0, 0), owner);
+    owner.reset();
+    check(!weak.expired(), "staged input buffer stays alive while the picture is pending");
+    raw->release(1);
+    check(session.wait(ticket).bytes.size() == kPayload, "picture completes");
+    check(weak.expired(), "staged input buffer is released once the picture completes");
+    session.finish();
+}
+
 int main()
 {
     test_default_without_controls();
@@ -1250,6 +1379,8 @@ int main()
     test_multi_slice_controls();
     test_temporal_layer_controls();
     test_roi_controls();
+    test_dynamic_frame_rate_and_output_first_sparm();
+    test_staged_input_owner_lifetime();
     if (failures) {
         std::cerr << failures << " encode session check(s) failed\n";
         return 1;

@@ -194,6 +194,11 @@ struct Context {
         std::shared_ptr<iris::EncoderSession> session;
     };
     std::map<VASurfaceID, EncSubmitted> enc_submitted;
+    // Reusable staging buffers for imported encode inputs whose layout does
+    // not match the V4L2 raw port (e.g. freedreno's page-aligned 1080p GBM
+    // NV12 with chroma_skew != 0). Entries with use_count() == 1 are idle;
+    // in-flight ones are kept alive by EncoderSession::Pending::input_owner.
+    std::vector<std::shared_ptr<iris::StableBuffer>> enc_staging;
 
     // VideoProc state: one picture, one or two VAProcPipelineParameterBuffers
     // (a main pass and, when the client blends, an overlay pass). The client's

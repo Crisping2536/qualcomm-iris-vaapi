@@ -61,6 +61,7 @@ jobs:
             va-vtable \
             va-config-attributes \
             va-gst-filter \
+            va-end-picture-sync \
             va-platform \
             iris-va-vtable-surface \
             annexb \

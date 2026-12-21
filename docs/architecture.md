@@ -196,7 +196,9 @@ When a CAPTURE completion arrives with a token that has a pending Surface:
   completion is copied into that buffer and the slot is released
   immediately. The copy engine is **GPU blit** (EGL/GLES on Adreno, both
   sides imported as DMA-BUF, no CPU touch) by default, **CPU memcpy** as
-  fallback and for diagnostics. Before writing, wait on the destination
+  fallback (also used automatically whenever a surface's pitch, luma offset
+  or chroma offset is not 64-byte aligned for Adreno linear EGL import) and
+  for diagnostics. Before writing, wait on the destination
   DMA-BUF's implicit fence (`poll(POLLOUT)`): the compositor may still be
   sampling the previous frame from that buffer.
 - **Import**: the same pre-exporting surface, but the firmware decodes
@@ -212,7 +214,21 @@ When a CAPTURE completion arrives with a token that has a pending Surface:
   firmware decodes as several pictures (a VP9 alt-ref superframe) gets its
   client buffer queued once per completion before the first one returns, so
   the firmware still chooses only between the same picture's memory and
-  never stalls waiting for somewhere to put the second half. Measured scope
+  never stalls waiting for somewhere to put the second half. Because
+  pre-exporting clients such as Chrome hand the cached DMA-BUF to the
+  compositor immediately after `vaEndPicture` without calling `vaSyncSurface`,
+  `vaEndPicture` calls `Session::ensure_fenced_or_wait()` for a
+  `persistent_export` surface whenever the session runs in decode-order mode.
+  When the kernel module exposes `capture_fence=Y`
+  (`packaging/kernel/0018-7.3.4-capture-dmabuf-fence.patch`) and the session
+  uses Import memory, `ensure_fenced_or_wait()` waits only until the picture's
+  DMA-BUF has been `QBUF`'d into `CAPTURE` (attaching the kernel's
+  `DMA_RESV_USAGE_WRITE` implicit fence) and returns immediately so VPU decode
+  overlaps with the client's next frame while Viz waits on the DMA-BUF fence.
+  On Copy sessions or kernels without `capture_fence`, it falls back to
+  waiting for completion before returning. Display-order sessions remain
+  asynchronous so the firmware's reorder window does not stall every picture,
+  and Direct surfaces remain asynchronous. Measured scope
   and failures: TEST-RESULTS.md.
 
 **UBWC surfaces** put the same three policies on a compressed buffer. The
@@ -271,14 +287,19 @@ is no compressor in this stack, so nothing fills one as an encode input.
 
 A surface created over client memory (`vaCreateSurfaces2` with
 `VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2` or the older `_DRM_PRIME`) does not
-allocate. `src/util/prime.cc` checks the descriptor against this layout and
-the resulting `StableBuffer` is a duplicate of the client's fd, marked
-`persistent_export`, so Import and Copy act on it unchanged and it works as
-an encode input too. A QCOM_COMPRESSED descriptor must name the same four
-planes and offsets the driver would export. A buffer in any other geometry,
-modifier or object count is `VA_STATUS_ERROR_INVALID_PARAMETER` at creation:
-the firmware would write its own layout into it and neither side would notice
-until the picture was wrong.
+allocate. `src/util/prime.cc` checks the descriptor and the resulting
+`StableBuffer` is a duplicate of the client's fd, marked `persistent_export`.
+A `QCOM_COMPRESSED` descriptor must name the exact four Q08C planes and
+offsets the driver would export. Linear NV12, P010, BGRA and RGBA descriptors
+may carry any valid single-object pitch and sample-aligned plane offsets,
+including a chroma plane offset off the row grid (`chroma_skew`, as Mesa's
+freedreno produces for page-aligned 1080p GBM NV12 buffers). Buffers matching
+the CAPTURE layout take zero-copy Import on decode and direct V4L2 queueing on
+encode; any other linear layout falls back to Copy on decode and stages into a
+reusable CAPTURE-layout buffer on encode, so the firmware never reads or writes
+misaligned chroma. A tiled modifier, multi-object descriptor, overlapping
+planes or undersized buffer is `VA_STATUS_ERROR_INVALID_PARAMETER` at
+creation.
 
 ### 3.5 What is gone
 
@@ -1124,18 +1145,22 @@ regenerated from the pinned modules and compared by `test/run-static-checks.sh`.
     first rounded down to a whole number of (P, B) groups (1 + n * (B + 1)):
     the firmware's own IDR otherwise lands on a picture inside a pair, and
     the stream is corrupt from that IDR on.
-15. An encode timestamp rises strictly: the session rate is fixed at
-    configuration time and each picture advances by one frame duration. VA
-    clients send the frame rate only with IDR pictures, and a timestamp
-    derived per picture therefore went backwards after every GOP boundary,
-    which stopped the firmware returning access units.
-16. A surface created over client memory is a view of exactly one DMA-BUF in
-    the CAPTURE layout — linear with a pitched luma/chroma pair, or
-    QCOM_COMPRESSED with the four Q08C planes at the kernel's offsets; the
-    driver owns a duplicate of the fd and the client may close its own. Any
-    other geometry, modifier or object count is
-    `VA_STATUS_ERROR_INVALID_PARAMETER` at creation, never a picture decoded
-    into the wrong pixels.
+15. An encode timestamp rises strictly: each picture advances cumulatively by
+    one frame duration at the active session rate. VA clients send the frame
+    rate only with IDR pictures (or when changing fps mid-stream), so pictures
+    without a `VAEncMiscParameterTypeFrameRate` keep the active rate rather
+    than reverting to a fallback, and an explicit mid-stream rate change
+    updates `VIDIOC_S_PARM` (OUTPUT first, plus CAPTURE only when the kernel
+    accepted it at configure) while timestamps continue rising monotonically.
+16. A surface created over client memory is a view of exactly one DMA-BUF —
+    linear with a valid sample-aligned luma/chroma or packed RGB layout
+    (including off-row-grid `chroma_skew`), or `QCOM_COMPRESSED` with the exact
+    four Q08C planes at the kernel's offsets; the driver owns a duplicate of
+    the fd and the client may close its own. Only buffers matching the CAPTURE
+    layout are handed directly to the VPU; other linear layouts publish via
+    Copy on decode and stage into a CAPTURE-layout buffer on encode. Any
+    invalid geometry, overlapping plane, unsupported modifier or multi-object
+    descriptor is `VA_STATUS_ERROR_INVALID_PARAMETER` at creation.
 17. An AV1 picture is submitted at `vaEndPicture`. The internal eight-slot
     DPB assigns refresh slots itself and rewrites `ref_frame_idx[]` to those
     slot numbers, so no successor is needed to name refreshed slots. When all
