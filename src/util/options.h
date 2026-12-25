@@ -51,6 +51,10 @@ struct Options {
     // grained picture, so the completion publishes into
     // current_display_picture and current_frame carries no pixels.
     bool hardware_grain = false;
+    // Promote client AV1 show_frame=0 pictures to show_frame=1 for firmware
+    // generations that skip CAPTURE pixel writes on hidden frames; internal
+    // DPB install replays stay hidden. Off by default.
+    bool av1_force_shown = false;
     // Advertise on an Iris platform nothing here was qualified on. Off by
     // default: a port brings its own evidence first (docs/porting.md).
     bool unverified_platform = false;

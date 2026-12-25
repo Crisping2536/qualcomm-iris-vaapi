@@ -130,29 +130,48 @@ private:
 struct FrameHeader {
     unsigned frame_type;
     bool show_frame;
+    bool showable_frame;
+    bool error_resilient;
+    unsigned order_hint;
+    unsigned primary_ref_frame;
     uint8_t refresh;
+    unsigned ref_order_hints[kSlots];
 };
 
-FrameHeader frame_header(const Obu& frame, bool allow_screen_content, bool error_resilient)
+// Parse OBU_FRAME header fields emitted by av1_obu.cc.
+FrameHeader frame_header_full(const Obu& frame,
+    bool enable_order_hint = false, unsigned order_hint_bits = 0)
 {
     Bits b(frame.payload);
     b.get(1); // show_existing_frame
     const unsigned type = b.get(2);
     const bool show = b.get(1) != 0;
-    if (!show)
-        b.get(1); // showable_frame
-    b.get(1); // error_resilient_mode
+    const bool showable = show ? false : (b.get(1) != 0);
+    const bool implicit_refresh = type == 3 || (type == 0 && show);
+    const bool er = implicit_refresh ? true : (b.get(1) != 0);
     b.get(1); // disable_cdf_update
-    if (allow_screen_content) {
-        b.get(1); // allow_screen_content_tools
+    const bool sct = b.get(1) != 0; // allow_screen_content_tools (always present)
+    if (sct)
         b.get(1); // force_integer_mv
+    if (type != 3)
+        b.get(1); // frame_size_override_flag
+    const unsigned oh = (enable_order_hint && order_hint_bits > 0)
+        ? static_cast<unsigned>(b.get(order_hint_bits)) : 0u;
+    const bool frame_is_intra = type == 0 || type == 2;
+    const unsigned pref = (!frame_is_intra && !er)
+        ? static_cast<unsigned>(b.get(3)) : 7u;
+    const uint8_t refresh = implicit_refresh ? 0xffu : static_cast<uint8_t>(b.get(8));
+    FrameHeader out = { type, show, showable, er, oh, pref, refresh, {} };
+    if ((!frame_is_intra || refresh != 0xffu) && er && enable_order_hint && order_hint_bits > 0) {
+        for (unsigned i = 0; i < kSlots; ++i)
+            out.ref_order_hints[i] = static_cast<unsigned>(b.get(order_hint_bits));
     }
-    b.get(1); // frame_size_override_flag
-    // The test fixtures disable order hints and set primary_ref_frame to
-    // PRIMARY_REF_NONE, so no order_hint or primary bits precede refresh.
-    const uint8_t refresh = static_cast<uint8_t>(b.get(8));
-    (void)error_resilient;
-    return { type, show, refresh };
+    return out;
+}
+
+FrameHeader frame_header(const Obu& frame, bool, bool)
+{
+    return frame_header_full(frame);
 }
 
 void translate(const VADecPictureParameterBufferAV1& p,
@@ -526,6 +545,259 @@ void test_rejects_reference_index_outside_the_map()
         "ref_frame_idx outside the reference map is refused");
 }
 
+void test_force_shown_promotes_client_hidden_frames()
+{
+    iris::codec::AccessUnit out;
+
+    // 1. Default force_shown=false keeps hidden KEY_FRAME hidden (frame_type=0, show_frame=0).
+    {
+        auto def = iris::codec::make_av1_dpb(VAProfileAV1Profile0, false, false);
+        auto key = params(50, true, 0);
+        key.pic_info_fields.bits.show_frame = 0;
+        key.pic_info_fields.bits.showable_frame = 1;
+        for (unsigned i = 0; i < kSlots; ++i)
+            key.ref_frame_map[i] = VA_INVALID_SURFACE;
+        translate(key, *def, out);
+        check(out.hidden, "default force_shown=false keeps hidden key frame hidden");
+        std::vector<FrameHeader> headers;
+        for (const auto& o : obus(out.bytes))
+            if (o.type == 6)
+                headers.push_back(frame_header_full(o));
+        check(headers.size() == 1 && headers[0].frame_type == 0 && !headers[0].show_frame
+                && headers[0].showable_frame && headers[0].refresh == 0x01,
+            "force_shown=false emits hidden KEY_FRAME with single-slot refresh");
+    }
+
+    // 2. force_shown=true keeps initial hidden KEY_FRAME as KEY_FRAME (AV1 7.5)
+    //    with show_frame=1 (implicit all-slot refresh is verified on DPB state in #7).
+    auto t = iris::codec::make_av1_dpb(VAProfileAV1Profile0, false, true);
+    {
+        auto key = params(100, true, 0);
+        key.pic_info_fields.bits.show_frame = 0;
+        key.pic_info_fields.bits.showable_frame = 1;
+        for (unsigned i = 0; i < kSlots; ++i)
+            key.ref_frame_map[i] = VA_INVALID_SURFACE;
+        translate(key, *t, out);
+        check(out.sequence_start, "promoted initial hidden key frame starts sequence");
+        check(!out.hidden, "force_shown marks hidden key frame non-hidden");
+        const auto u = obus(out.bytes);
+        bool saw_seq = false;
+        std::vector<FrameHeader> headers;
+        for (const auto& o : u) {
+            if (o.type == 1)
+                saw_seq = true;
+            if (o.type == 6)
+                headers.push_back(frame_header_full(o));
+        }
+        check(saw_seq, "promoted initial hidden key frame emits sequence header");
+        check(headers.size() == 1 && headers[0].frame_type == 0 && headers[0].show_frame,
+            "promoted initial hidden key frame stays KEY_FRAME with show_frame=1");
+    }
+
+    // 3. Promoted hidden INTER_FRAME stays INTER_FRAME with show_frame=1 and single-slot refresh.
+    {
+        auto hidden_inter = params(101, false, 1);
+        hidden_inter.pic_info_fields.bits.show_frame = 0;
+        hidden_inter.pic_info_fields.bits.showable_frame = 1;
+        hidden_inter.ref_frame_map[0] = 100;
+        for (unsigned i = 0; i < 7; ++i)
+            hidden_inter.ref_frame_idx[i] = 0;
+        translate(hidden_inter, *t, out);
+        check(!out.hidden, "force_shown marks hidden inter frame non-hidden");
+        std::vector<FrameHeader> headers;
+        for (const auto& o : obus(out.bytes))
+            if (o.type == 6)
+                headers.push_back(frame_header_full(o));
+        check(headers.size() == 1 && headers[0].frame_type == 1 && headers[0].show_frame
+                && headers[0].refresh == 0x02,
+            "promoted hidden inter frame stays INTER with show_frame=1 and refresh=0x02");
+    }
+
+    // 4. Mid-stream hidden KEY_FRAME emits sequence header + KEY_FRAME + show_frame=1.
+    {
+        auto key2 = params(200, true, 0);
+        key2.pic_info_fields.bits.show_frame = 0;
+        key2.pic_info_fields.bits.showable_frame = 0;
+        for (unsigned i = 0; i < kSlots; ++i)
+            key2.ref_frame_map[i] = VA_INVALID_SURFACE;
+        translate(key2, *t, out);
+        check(out.sequence_start && !out.hidden, "mid-stream hidden key frame restarts sequence shown");
+        bool saw_seq = false;
+        std::vector<FrameHeader> headers;
+        for (const auto& o : obus(out.bytes)) {
+            if (o.type == 1)
+                saw_seq = true;
+            if (o.type == 6)
+                headers.push_back(frame_header_full(o));
+        }
+        check(saw_seq && headers.size() == 1 && headers[0].frame_type == 0
+                && headers[0].show_frame,
+            "mid-stream hidden key frame emits sequence header + shown KEY_FRAME");
+    }
+
+    // 5. Hidden SWITCH_FRAME stays SWITCH_FRAME with show_frame=1.
+    {
+        auto sw = params(201, false, 1);
+        sw.pic_info_fields.bits.frame_type = 3; // SWITCH_FRAME
+        sw.pic_info_fields.bits.show_frame = 0;
+        sw.pic_info_fields.bits.showable_frame = 1;
+        sw.frame_width_minus1 = 62;
+        sw.ref_frame_map[0] = 200;
+        translate(sw, *t, out);
+        check(!out.hidden, "promoted hidden SWITCH_FRAME is non-hidden");
+        std::vector<FrameHeader> headers;
+        for (const auto& o : obus(out.bytes))
+            if (o.type == 6)
+                headers.push_back(frame_header_full(o));
+        check(headers.size() == 1 && headers[0].frame_type == 3 && headers[0].show_frame,
+            "promoted hidden SWITCH_FRAME stays SWITCH_FRAME with show_frame=1");
+    }
+
+    // 6. Promoted non-showable hidden frame strips stale apply_grain=1 under
+    //    hardware_grain=true, while a showable hidden frame preserves it.
+    {
+        auto tg_stale = iris::codec::make_av1_dpb(VAProfileAV1Profile0, true, true);
+        auto tg_clean = iris::codec::make_av1_dpb(VAProfileAV1Profile0, true, true);
+        auto tg_showable = iris::codec::make_av1_dpb(VAProfileAV1Profile0, true, true);
+        auto k = params(300, true, 0);
+        k.seq_info_fields.fields.film_grain_params_present = 1;
+        for (unsigned i = 0; i < kSlots; ++i)
+            k.ref_frame_map[i] = VA_INVALID_SURFACE;
+        iris::codec::AccessUnit a, b, c;
+        translate(k, *tg_stale, a);
+        translate(k, *tg_clean, b);
+        translate(k, *tg_showable, c);
+
+        auto stale = params(301, false, 1);
+        stale.seq_info_fields.fields.film_grain_params_present = 1;
+        stale.pic_info_fields.bits.show_frame = 0;
+        stale.pic_info_fields.bits.showable_frame = 0;
+        stale.ref_frame_map[0] = 300;
+        for (unsigned i = 0; i < 7; ++i)
+            stale.ref_frame_idx[i] = 0;
+        stale.film_grain_info.film_grain_info_fields.bits.apply_grain = 1;
+        stale.film_grain_info.grain_seed = 0x1234;
+
+        auto clean = stale;
+        clean.film_grain_info.film_grain_info_fields.bits.apply_grain = 0;
+        clean.film_grain_info.grain_seed = 0;
+
+        auto showable = stale;
+        showable.pic_info_fields.bits.showable_frame = 1;
+
+        translate(stale, *tg_stale, a);
+        translate(clean, *tg_clean, b);
+        translate(showable, *tg_showable, c);
+        check(a.bytes == b.bytes, "non-showable promoted frame strips stale apply_grain (hw_grain=true)");
+        check(c.bytes != b.bytes, "showable promoted frame preserves apply_grain (hw_grain=true)");
+    }
+
+    // 7. Verify effective_resets updates ALL 8 reference order_hints after a
+    //    promoted hidden KEY_FRAME (non-zero order_hint), and verify
+    //    error_resilient_mode=0 + non-default primary_ref_frame=2.
+    {
+        auto toh = iris::codec::make_av1_dpb(VAProfileAV1Profile0, false, true);
+        auto k = params(400, true, 5);
+        k.seq_info_fields.fields.enable_order_hint = 1;
+        k.order_hint_bits_minus_1 = 7;
+        k.pic_info_fields.bits.show_frame = 0;
+        k.pic_info_fields.bits.showable_frame = 1;
+        for (unsigned i = 0; i < kSlots; ++i)
+            k.ref_frame_map[i] = VA_INVALID_SURFACE;
+        translate(k, *toh, out);
+
+        auto er_follow = params(401, false, 9);
+        er_follow.seq_info_fields.fields.enable_order_hint = 1;
+        er_follow.order_hint_bits_minus_1 = 7;
+        er_follow.pic_info_fields.bits.error_resilient_mode = 1;
+        er_follow.ref_frame_map[0] = 400;
+        for (unsigned i = 0; i < 7; ++i)
+            er_follow.ref_frame_idx[i] = 0;
+        translate(er_follow, *toh, out);
+        std::vector<FrameHeader> erh;
+        for (const auto& o : obus(out.bytes))
+            if (o.type == 6)
+                erh.push_back(frame_header_full(o, true, 8));
+        bool all_five = erh.size() == 1 && erh[0].order_hint == 9;
+        for (unsigned i = 0; all_five && i < kSlots; ++i)
+            all_five = all_five && erh[0].ref_order_hints[i] == 5;
+        check(all_five, "promoted hidden KEY_FRAME refreshes all 8 order_hint slots (effective_resets)");
+
+        auto h = params(402, false, 12);
+        h.seq_info_fields.fields.enable_order_hint = 1;
+        h.order_hint_bits_minus_1 = 7;
+        h.pic_info_fields.bits.show_frame = 0;
+        h.pic_info_fields.bits.showable_frame = 1;
+        h.pic_info_fields.bits.error_resilient_mode = 0;
+        h.primary_ref_frame = 2;
+        h.ref_frame_map[0] = 400;
+        h.ref_frame_map[1] = 401;
+        for (unsigned i = 0; i < 7; ++i)
+            h.ref_frame_idx[i] = i % 2;
+        translate(h, *toh, out);
+        check(!out.hidden, "order_hint+non-ER hidden frame promoted non-hidden");
+        std::vector<FrameHeader> headers;
+        for (const auto& o : obus(out.bytes))
+            if (o.type == 6)
+                headers.push_back(frame_header_full(o, true, 8));
+        check(headers.size() == 1 && headers[0].frame_type == 1 && headers[0].show_frame
+                && !headers[0].error_resilient && headers[0].order_hint == 12
+                && headers[0].primary_ref_frame == 2 && headers[0].refresh == 0x04,
+            "order_hint+non-ER promoted header preserves order_hint, primary_ref_frame=2, refresh=0x04");
+    }
+
+    // 8. Fill all 8 slots, place a hidden INTER_FRAME into pending_, and verify
+    //    the install replay stays hidden (show_frame=0) while the client's
+    //    hidden target is promoted (show_frame=1) with distinct non-zero refreshes.
+    {
+        auto ti = iris::codec::make_av1_dpb(VAProfileAV1Profile0, false, true);
+        auto k = params(500, true, 0);
+        for (unsigned i = 0; i < kSlots; ++i)
+            k.ref_frame_map[i] = VA_INVALID_SURFACE;
+        translate(k, *ti, out);
+        for (unsigned frame = 2; frame <= 8; ++frame) {
+            auto p = params(500 + frame - 1, false, frame - 1);
+            for (unsigned i = 0; i < kSlots; ++i)
+                p.ref_frame_map[i] = i < frame - 1 ? static_cast<VASurfaceID>(500 + i)
+                    : VA_INVALID_SURFACE;
+            for (unsigned i = 0; i < 7; ++i)
+                p.ref_frame_idx[i] = 0;
+            translate(p, *ti, out);
+        }
+        auto pending_hidden = params(508, false, 8);
+        pending_hidden.pic_info_fields.bits.show_frame = 0;
+        pending_hidden.pic_info_fields.bits.showable_frame = 1;
+        for (unsigned i = 0; i < kSlots; ++i)
+            pending_hidden.ref_frame_map[i] = 500 + i;
+        translate(pending_hidden, *ti, out);
+
+        auto hidden_install = params(509, false, 9);
+        hidden_install.pic_info_fields.bits.show_frame = 0;
+        for (unsigned i = 0; i < kSlots; ++i)
+            hidden_install.ref_frame_map[i] = 500 + i;
+        hidden_install.ref_frame_map[1] = VA_INVALID_SURFACE;
+        hidden_install.ref_frame_map[7] = 508;
+        for (unsigned i = 0; i < 7; ++i)
+            hidden_install.ref_frame_idx[i] = 7;
+        translate(hidden_install, *ti, out);
+        check(out.completions == 2, "force_shown install unit still declares two completions");
+        check(!out.hidden, "force_shown install target is marked non-hidden");
+        std::vector<FrameHeader> headers;
+        for (const auto& o : obus(out.bytes))
+            if (o.type == 6)
+                headers.push_back(frame_header_full(o));
+        check(headers.size() == 2, "force_shown install unit emits two frames");
+        if (headers.size() == 2) {
+            check(headers[0].frame_type == 1 && !headers[0].show_frame
+                    && !headers[0].showable_frame && headers[0].refresh == 0x02,
+                "internal install replay of pending hidden INTER frame stays hidden with refresh=0x02");
+            check(headers[1].frame_type == 1 && headers[1].show_frame
+                    && headers[1].refresh == 0x80,
+                "promoted client target frame sets show_frame=1 with refresh=0x80");
+        }
+    }
+}
+
 int main()
 {
     try {
@@ -535,6 +807,7 @@ int main()
         test_install_resolves_references_to_pending_surface();
         test_client_hidden_frame();
         test_hidden_install_target_stays_hidden();
+        test_force_shown_promotes_client_hidden_frames();
         test_sequence_restart_clears_slots();
         test_flush_has_no_tail();
         test_rejects_tiles_outside_the_data();

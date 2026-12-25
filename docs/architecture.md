@@ -691,9 +691,10 @@ Read once in `VA_DRIVER_INIT_FUNC`, stored in `Options`, passed down.
 | `V4L2_VA_UBWC` | on | Set to `0` to stop offering Q08C surfaces to clients that request `QCOM_COMPRESSED`. |
 | `V4L2_VA_UNVERIFIED_PLATFORM` | off | Advertise on a platform `data/iris-codec-capabilities.json` does not list (§2). For porting. |
 | `V4L2_VA_HW_GRAIN` | off | Let the firmware apply AV1 film grain from the rebuilt header and publish the grained picture into `current_display_picture`. Off keeps the software blend (`src/va/grain.cc`). |
+| `V4L2_VA_AV1_FORCE_SHOWN` | off | Promote client `show_frame=0` AV1 frames to `show_frame=1` (clearing `showable_frame` and `out.hidden`) for firmware that skips OPB output on hidden frames; internal DPB install replays stay hidden. Any non-empty value enables (including `0`). |
 | `V4L2_VA_DUMP` | off | Directory for submitted access units. |
 
-Thirteen switches. `test/static/iris-env-doc-check.sh` keeps README and `options.cc` in
+Fourteen switches. `test/static/iris-env-doc-check.sh` keeps README and `options.cc` in
 sync by name, not by sentence.
 
 ## 7. Threading and locking

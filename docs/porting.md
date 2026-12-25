@@ -96,7 +96,16 @@ policy may be advertised on a new SoC until its own hardware gate passes and
 - Resolve nodes by name and confirm the decoder/encoder queue roles with
   `iris-device-check`.
 - Run every gate with `V4L2_VA_UNVERIFIED_PLATFORM=1` until the platform is
-  in the table, and record that the switch was set.
+  in the table, and record that the switch was set. If the new SoC's firmware
+  skips CAPTURE/OPB pixel writes on AV1 `show_frame=0` frames, also set
+  `V4L2_VA_AV1_FORCE_SHOWN=1` (any non-empty value enables, including `0`;
+  unset or leave empty to disable) and record it alongside
+  `V4L2_VA_UNVERIFIED_PLATFORM=1`. Two-completion install units in general
+  (including under `V4L2_VA_AV1_FORCE_SHOWN`) require a kernel that
+  preserves timestamps on error completions (`0004`/`0009`), combining it
+  with `V4L2_VA_HW_GRAIN` on showable hidden frames is unvalidated, and
+  `test/target/av1-obu-roundtrip.sh` is expected to fail its display-order
+  comparison on streams with hidden alt-ref frames.
 - Re-derive the capability table from `vainfo`, `v4l2-ctl` and exact
   software/VA framemd5 runs. Update the table, `src/va/driver.cc`, both
   READMEs and the required checks in one commit.
