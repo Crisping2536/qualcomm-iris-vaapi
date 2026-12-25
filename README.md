@@ -184,6 +184,7 @@ Imported DMA-BUFs must match the native CAPTURE layout: one linear object with a
 | `V4L2_VA_UBWC` | on (`0` disables) | Offer UBWC (Q08C) decode surfaces to clients that request the `QCOM_COMPRESSED` modifier |
 | `V4L2_VA_UNVERIFIED_PLATFORM` | off | Advertise on an Iris platform other than the qualified `qcom,sm8550-iris`; for porting, see `docs/porting.md` |
 | `V4L2_VA_HW_GRAIN` | off | Let the firmware apply AV1 film grain from the rebuilt header; the grained picture lands on `current_display_picture` |
+| `V4L2_VA_AV1_FORCE_SHOWN` | off | Any non-empty value enables (including `0`; unset or leave empty to disable): promote client AV1 `show_frame=0` frames to `show_frame=1` for firmware that skips CAPTURE pixel writes on hidden frames (internal DPB replays stay hidden; two-completion install units in general require timestamp-preserving error completions `0004`/`0009`); porting aid, see `docs/porting.md` |
 | `V4L2_VA_DUMP` | off | Directory path to dump submitted access units |
 
 ## Naming

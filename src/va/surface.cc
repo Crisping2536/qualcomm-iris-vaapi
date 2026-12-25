@@ -191,6 +191,10 @@ std::shared_ptr<Surface> grain_display(DriverData& d, Context& c,
     if (c.profile != VAProfileAV1Profile0 || !c.picture.parameters)
         return nullptr;
     const auto& picture = *static_cast<const VADecPictureParameterBufferAV1*>(c.picture.parameters);
+    // Per AV1 5.9.30, film grain params are absent when both show_frame and
+    // showable_frame are 0, so ignore stale apply_grain on non-showable frames.
+    if (!picture.pic_info_fields.bits.show_frame && !picture.pic_info_fields.bits.showable_frame)
+        return nullptr;
     if (!picture.film_grain_info.film_grain_info_fields.bits.apply_grain)
         return nullptr;
     // A client may name the same surface for both (no separate display
@@ -220,6 +224,10 @@ std::shared_ptr<Surface::GrainJob> queue_grain(DriverData& d, Context& c,
     if (c.profile != VAProfileAV1Profile0 || !c.picture.parameters)
         return nullptr;
     const auto& picture = *static_cast<const VADecPictureParameterBufferAV1*>(c.picture.parameters);
+    // Per AV1 5.9.30, film grain params are absent when both show_frame and
+    // showable_frame are 0, so ignore stale apply_grain on non-showable frames.
+    if (!picture.pic_info_fields.bits.show_frame && !picture.pic_info_fields.bits.showable_frame)
+        return nullptr;
     const auto& grain = picture.film_grain_info;
     if (!grain.film_grain_info_fields.bits.apply_grain)
         return nullptr;

@@ -132,6 +132,7 @@ HEVC Main 8-bit，FFmpeg 8.1.3。CPU 锁最高频，GPU 锁 680 MHz。解码不�
 | `V4L2_VA_UBWC` | on（`0` 关闭） | 向请求 `QCOM_COMPRESSED` 修饰符的客户端提供 UBWC（Q08C）解码表面 |
 | `V4L2_VA_UNVERIFIED_PLATFORM` | off | 在已验收的 `qcom,sm8550-iris` 之外的 Iris 平台上也声明 profile；移植用，见 `docs/porting.md` |
 | `V4L2_VA_HW_GRAIN` | 关闭 | 让固件按重建后的帧头施加 AV1 film grain，加过 grain 的画面落在 `current_display_picture` 上 |
+| `V4L2_VA_AV1_FORCE_SHOWN` | 关闭 | 任意非空值启用（含 `0`；取消设置或留空以禁用）：将客户端 AV1 `show_frame=0` 帧提升为 `show_frame=1`，供跳过隐藏帧 CAPTURE 像素写入的固件使用（内部 DPB 回放帧仍保持隐藏；双完成 install 单元普遍依赖保留错误缓冲时间戳的内核补丁 `0004`/`0009`）；移植辅助开关，见 `docs/porting.md` |
 | `V4L2_VA_DUMP` | off | 提交的码流单元转储目录路径 |
 
 ## 命名
