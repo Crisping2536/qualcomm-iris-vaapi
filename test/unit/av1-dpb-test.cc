@@ -3,10 +3,13 @@
 #include "../../src/codec/av1_dpb.h"
 #include "../../src/codec/translator.h"
 #include "../../src/util/error.h"
+#include "../../src/util/options.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -798,6 +801,30 @@ void test_force_shown_promotes_client_hidden_frames()
     }
 }
 
+void test_force_shown_env_option()
+{
+    const char* prev = std::getenv("V4L2_VA_AV1_FORCE_SHOWN");
+    const bool had_prev = prev != nullptr;
+    const std::string saved = had_prev ? prev : "";
+
+    unsetenv("V4L2_VA_AV1_FORCE_SHOWN");
+    check(!iris::Options::from_environment().av1_force_shown, "unset V4L2_VA_AV1_FORCE_SHOWN disables");
+
+    setenv("V4L2_VA_AV1_FORCE_SHOWN", "", 1);
+    check(!iris::Options::from_environment().av1_force_shown, "empty V4L2_VA_AV1_FORCE_SHOWN disables");
+
+    setenv("V4L2_VA_AV1_FORCE_SHOWN", "0", 1);
+    check(!iris::Options::from_environment().av1_force_shown, "V4L2_VA_AV1_FORCE_SHOWN=0 disables");
+
+    setenv("V4L2_VA_AV1_FORCE_SHOWN", "1", 1);
+    check(iris::Options::from_environment().av1_force_shown, "V4L2_VA_AV1_FORCE_SHOWN=1 enables");
+
+    if (had_prev)
+        setenv("V4L2_VA_AV1_FORCE_SHOWN", saved.c_str(), 1);
+    else
+        unsetenv("V4L2_VA_AV1_FORCE_SHOWN");
+}
+
 int main()
 {
     try {
@@ -808,6 +835,7 @@ int main()
         test_client_hidden_frame();
         test_hidden_install_target_stays_hidden();
         test_force_shown_promotes_client_hidden_frames();
+        test_force_shown_env_option();
         test_sequence_restart_clears_slots();
         test_flush_has_no_tail();
         test_rejects_tiles_outside_the_data();

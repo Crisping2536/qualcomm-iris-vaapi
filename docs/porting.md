@@ -98,8 +98,7 @@ policy may be advertised on a new SoC until its own hardware gate passes and
 - Run every gate with `V4L2_VA_UNVERIFIED_PLATFORM=1` until the platform is
   in the table, and record that the switch was set. If the new SoC's firmware
   skips CAPTURE/OPB pixel writes on AV1 `show_frame=0` frames, also set
-  `V4L2_VA_AV1_FORCE_SHOWN=1` (any non-empty value enables, including `0`;
-  unset or leave empty to disable) and record it alongside
+  `V4L2_VA_AV1_FORCE_SHOWN=1` (unset, empty, or `0` disables) and record it alongside
   `V4L2_VA_UNVERIFIED_PLATFORM=1`. Two-completion install units in general
   (including under `V4L2_VA_AV1_FORCE_SHOWN`) require a kernel that
   preserves timestamps on error completions (`0004`/`0009`), combining it
