@@ -49,8 +49,9 @@ struct Pending {
 
 class AV1Dpb final : public Translator {
 public:
-    AV1Dpb(VAProfile profile, bool hardware_grain)
+    AV1Dpb(VAProfile profile, bool hardware_grain, bool force_shown)
         : hardware_grain_(hardware_grain)
+        , force_shown_(force_shown)
     {
         require(profile == VAProfileAV1Profile0, "AV1 profile not supported", VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
     }
@@ -82,13 +83,13 @@ public:
         out.bytes.clear();
         out.deferred = false;
         out.sequence_start = starts_sequence;
-        // A client show_frame=0 picture has no pixels to publish. An install
-        // unit keeps that flag: when its shown half is hidden too, the
-        // firmware returns two NOSHOW completions under one token. The
-        // session consumes the first as invisible and publishes the client's
-        // hidden picture on the second (session.cc). Marking the target shown
-        // makes both completions invisible and leaves the client waiting.
-        out.hidden = params.pic_info_fields.bits.show_frame == 0;
+        // Without force_shown_, a client show_frame=0 picture is marked hidden.
+        // For two-completion install units, session_publish.cc consumes the
+        // first half as invisible via (completions - invisible) > 1 (requiring
+        // timestamp-preserving error completions 0004/0009). With force_shown_,
+        // the client target is promoted to show_frame=1 and marked non-hidden
+        // while any internal install replay frame stays hidden.
+        out.hidden = !force_shown_ && params.pic_info_fields.bits.show_frame == 0;
         out.released_surface = VA_INVALID_ID;
         out.completions = 1;
 
@@ -123,6 +124,7 @@ public:
             av1_update_reference_gm(references_, hidden, hidden_refresh);
 
             VADecPictureParameterBufferAV1 shown = params;
+            promote_shown(shown);
             remap_references(shown);
             const int shown_slot = free_slot(params);
             const uint8_t shown_refresh = resets ? 0xff
@@ -143,9 +145,14 @@ public:
                 : Pending { params, std::move(tile_data), std::move(tiles), picture.surface_id, true };
         } else {
             VADecPictureParameterBufferAV1 remapped = params;
+            promote_shown(remapped);
             remap_references(remapped);
+            // Re-evaluate after promote_shown(): a promoted hidden KEY_FRAME
+            // remains KEY_FRAME (AV1 7.5) and therefore refreshes all slots
+            // implicitly.
+            const bool effective_resets = av1_refreshes_all_slots(remapped);
             const int slot = free_slot(params);
-            const uint8_t refresh = resets ? 0xff
+            const uint8_t refresh = effective_resets ? 0xff
                 : slot >= 0 ? static_cast<uint8_t>(1u << slot) : 0;
             const bool built = av1_build_temporal_unit(out.bytes, remapped, sequence_, references_,
                 emit_sequence_header_, refresh, tile_data.data(), tiles, &reject);
@@ -189,6 +196,19 @@ private:
         const bool fit = av1_tiles_fit(data.size(), tiles, &reject);
         require(fit, reject ? reject : "AV1 tile payload does not fit the slice data",
             VA_STATUS_ERROR_INVALID_BUFFER);
+    }
+
+    void promote_shown(VADecPictureParameterBufferAV1& frame) const
+    {
+        if (!force_shown_ || frame.pic_info_fields.bits.show_frame != 0)
+            return;
+        const bool was_showable = frame.pic_info_fields.bits.showable_frame != 0;
+        frame.pic_info_fields.bits.show_frame = 1;
+        frame.pic_info_fields.bits.showable_frame = 0;
+        // Per AV1 5.9.30, film grain params are absent when both show_frame
+        // and showable_frame are 0, so a client may leave stale apply_grain=1.
+        if (!was_showable)
+            frame.film_grain_info.film_grain_info_fields.bits.apply_grain = 0;
     }
 
     bool pending_referenced(const VADecPictureParameterBufferAV1& params) const
@@ -271,13 +291,14 @@ private:
     bool seen_sequence_ = false;
     bool emit_sequence_header_ = false;
     bool hardware_grain_ = false;
+    bool force_shown_ = false;
 };
 
 } // namespace
 
-std::unique_ptr<Translator> make_av1_dpb(VAProfile profile, bool hardware_grain)
+std::unique_ptr<Translator> make_av1_dpb(VAProfile profile, bool hardware_grain, bool force_shown)
 {
-    return std::make_unique<AV1Dpb>(profile, hardware_grain);
+    return std::make_unique<AV1Dpb>(profile, hardware_grain, force_shown);
 }
 
 } // namespace iris::codec

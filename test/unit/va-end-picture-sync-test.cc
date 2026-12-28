@@ -284,6 +284,55 @@ void test_copy_still_waits_even_with_capture_fence()
     check(h.copier->copies == 2, "Copy engine published both pictures before vaEndPicture returned");
 }
 
+void test_av1_non_showable_grain_guards()
+{
+    va::DriverData d;
+    auto decoded = std::make_shared<va::Surface>();
+    decoded->width = 64;
+    decoded->height = 64;
+    decoded->fourcc = VA_FOURCC_NV12;
+    auto display = std::make_shared<va::Surface>();
+    display->width = 64;
+    display->height = 64;
+    display->fourcc = VA_FOURCC_NV12;
+    d.surfaces[10] = decoded;
+    d.surfaces[11] = display;
+
+    va::Context c;
+    c.profile = VAProfileAV1Profile0;
+    c.picture.surface_id = 10;
+
+    VADecPictureParameterBufferAV1 pic {};
+    pic.current_frame = 10;
+    pic.current_display_picture = 11;
+    pic.pic_info_fields.bits.show_frame = 0;
+    pic.pic_info_fields.bits.showable_frame = 0;
+    pic.film_grain_info.film_grain_info_fields.bits.apply_grain = 1;
+    c.picture.parameters = &pic;
+
+    // Non-showable frame (show_frame=0, showable_frame=0): stale apply_grain=1
+    // is ignored by both hardware-grain and software-grain entry points.
+    check(va::grain_display(d, c, decoded) == nullptr,
+        "grain_display ignores stale apply_grain on non-showable AV1 frame");
+    check(va::queue_grain(d, c, decoded) == nullptr,
+        "queue_grain ignores stale apply_grain on non-showable AV1 frame");
+
+    // Showable hidden frame (show_frame=0, showable_frame=1): apply_grain=1 is
+    // still honoured by grain_display and validated by queue_grain.
+    pic.pic_info_fields.bits.showable_frame = 1;
+    check(va::grain_display(d, c, decoded) == display,
+        "grain_display resolves display surface on showable hidden AV1 frame");
+
+    pic.current_display_picture = VA_INVALID_ID;
+    bool rejected = false;
+    try {
+        (void)va::queue_grain(d, c, decoded);
+    } catch (const iris::Error& err) {
+        rejected = err.status == VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+    check(rejected, "queue_grain still validates showable hidden AV1 frame");
+}
+
 } // namespace
 
 int main()
@@ -294,6 +343,7 @@ int main()
     test_display_order_does_not_stall_in_end_picture();
     test_import_with_capture_fence_returns_once_qbufd();
     test_copy_still_waits_even_with_capture_fence();
+    test_av1_non_showable_grain_guards();
     if (failures) {
         std::cerr << failures << " va-end-picture-sync check(s) failed\n";
         return 1;

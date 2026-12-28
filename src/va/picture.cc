@@ -38,7 +38,8 @@ bool starts_with_start_code(const uint8_t* data, size_t size)
     return size >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1;
 }
 
-std::unique_ptr<iris::codec::Translator> make_translator(VAProfile profile, bool hardware_grain)
+std::unique_ptr<iris::codec::Translator> make_translator(
+    VAProfile profile, bool hardware_grain, bool av1_force_shown)
 {
     switch (profile) {
 #pragma GCC diagnostic push
@@ -56,7 +57,7 @@ std::unique_ptr<iris::codec::Translator> make_translator(VAProfile profile, bool
     case VAProfileVP9Profile2:
         return iris::codec::make_vp9(profile);
     case VAProfileAV1Profile0:
-        return iris::codec::make_av1_dpb(profile, hardware_grain);
+        return iris::codec::make_av1_dpb(profile, hardware_grain, av1_force_shown);
     default:
         throw iris::Error(VA_STATUS_ERROR_UNSUPPORTED_PROFILE, "no translator for profile");
     }
@@ -909,7 +910,8 @@ VAStatus createContext(VADriverContextP ctx, VAConfigID config, int width, int h
             return VA_STATUS_SUCCESS;
         }
 
-        c->translator = make_translator(cfg.profile, d.options.hardware_grain);
+        c->translator = make_translator(
+            cfg.profile, d.options.hardware_grain, d.options.av1_force_shown);
 
         iris::SessionConfig sc;
         sc.codec_pixelformat = c->translator->v4l2_pixelformat();
