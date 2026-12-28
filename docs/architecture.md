@@ -174,12 +174,18 @@ When a CAPTURE completion arrives with a token that has a pending Surface:
   is the policy for clients that export or map a surface only after it has
   been decoded (FFmpeg, GStreamer, mpv, `vaGetImage` users). Every export
   after this point hands out the slot's own DMA-BUF. Direct pins one CAPTURE
-  frame per decoded picture the client has not consumed, and the driver
-  cannot see that queue; the automatic policy therefore offers it only when
-  the pool has headroom over the firmware minimum (eight pictures, the
-  FFmpeg filter backlog measured at 8K). At a geometry where the memory
-  budget leaves less, the completion uses the Copy policy instead, which
-  releases the slot immediately. At 8K that is the whole difference between
+  frame per decoded picture the client has not consumed; once the CAPTURE
+  pool is configured, the automatic policy offers Direct only when the pool
+  has static headroom over the firmware minimum (eight pictures, the FFmpeg
+  filter backlog measured at 8K) and pinning one more picture still leaves
+  at least `max(firmware_min, 1)` CAPTURE slots unpinned across held and
+  pending Direct pictures (in-flight Copy pictures release their slot at
+  completion and are not counted; an explicit `PublishOverride::Direct`
+  bypasses this gate). When the static headroom bound is not met, the
+  session stays on Copy for that pool configuration; when only the live
+  reserve bound is reached, that picture uses Copy instead (releasing the
+  slot immediately) and Direct resumes as soon as the client releases held
+  surfaces. At 8K that is the whole difference between
   the policies: the 384 MiB budget grants eight frames, which is the
   firmware minimum plus one, so Auto publishes Copy; with the patched
   kernel's `capture_sg=1` the same pool is 720 MiB and fifteen frames, and

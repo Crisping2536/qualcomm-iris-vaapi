@@ -61,13 +61,19 @@ unsigned default_au_capacity(unsigned width, unsigned height)
     return 2u << 20;
 }
 
-unsigned capture_pool_count(unsigned wanted, uint64_t frame_size, int firmware_min, uint64_t budget)
+// V4L2_CID_MIN_BUFFERS_FOR_CAPTURE is the firmware's non-negotiable floor;
+// when absent (0), reserve 1 slot so STOP still has a CAPTURE buffer to
+// deliver V4L2_BUF_FLAG_LAST.
+unsigned capture_reserve(unsigned firmware_min)
+{
+    return firmware_min > 0 ? firmware_min : 1u;
+}
+
+unsigned capture_pool_count(unsigned wanted, uint64_t frame_size, unsigned firmware_min, uint64_t budget)
 {
     if (frame_size == 0)
         return wanted;
-    // The firmware's minimum is not negotiable: it needs that many slots to
-    // run at all, even when the budget would prefer fewer.
-    const unsigned floor = firmware_min > 0 ? static_cast<unsigned>(firmware_min) : 1u;
+    const unsigned floor = capture_reserve(firmware_min);
     const uint64_t affordable = std::max<uint64_t>(floor, budget / frame_size);
     return std::min(wanted, static_cast<unsigned>(std::min<uint64_t>(affordable, kMaxCapturePool)));
 }
@@ -146,12 +152,28 @@ bool Session::supports_import() const
     // The codec qualification comes from the capability table, never from a
     // local guess; see data/iris-codec-capabilities.json ("publish_import")
     // and the note there for why VP9 is a fallback.
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!config_.import_allowed || mode_ != SessionMode::DecodeOrder || import_rejected_)
         return false;
     return pool_.capture_count() == 0 || pool_.capture_memory() == CaptureMemory::Import;
 }
 
-
+bool Session::can_publish_direct() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    const unsigned count = pool_.capture_count();
+    if (count == 0)
+        return true;
+    const unsigned reserve = capture_reserve(firmware_min_);
+    if (count <= reserve || count < firmware_min_ + kDirectHeadroom)
+        return false;
+    unsigned in_flight_direct = 0;
+    for (const auto& [token, target] : pending_) {
+        if (target->publish == Publish::Direct)
+            ++in_flight_direct;
+    }
+    return pool_.capture_held() + in_flight_direct < count - reserve;
+}
 
 bool Session::import_compatible(const Layout& client, const Layout& capture)
 {
@@ -308,8 +330,8 @@ void Session::configure_capture()
     const unsigned firmware_min = minimum && *minimum > 0 ? static_cast<unsigned>(*minimum) : 0;
     const uint64_t budget = device_->capture_from_system() ? kSystemCaptureMemoryBudget : kCaptureMemoryBudget;
     const unsigned wanted = capture_pool_count(
-        capture_pool_wanted(config_.surface_count, firmware_min), layout.size, static_cast<int>(firmware_min), budget);
-    direct_min_pool_ = firmware_min + kDirectHeadroom;
+        capture_pool_wanted(config_.surface_count, firmware_min), layout.size, firmware_min, budget);
+    firmware_min_ = firmware_min;
     pool_.allocate_capture(wanted, layout, memory);
     trace_("capture configure %ux%u stride=%u size=%u visible=%ux%u pool=%u memory=%s firmware-min=%d",
         granted.width, granted.height, granted.bytesperline, granted.sizeimage, visible_.width, visible_.height,
