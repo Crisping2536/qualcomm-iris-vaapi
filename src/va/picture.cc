@@ -82,6 +82,73 @@ std::unique_ptr<iris::codec::Encoder> make_encoder(VAProfile profile, iris::Rate
     }
 }
 
+// Consecutive Direct pictures without borrowing from Context::copy_scratch
+// before releasing idle fallback buffers back to the OS.
+constexpr unsigned kCopyScratchIdleTrim = 32;
+
+bool can_reclaim_copy_buffer(const Surface& s)
+{
+    return s.stable && !s.persistent_export && !s.target->pending && s.derived_images == 0
+        && s.acquired_handles == 0 && !s.grain && s.stable.use_count() == 1;
+}
+
+void reclaim_copy_buffer(DriverData& d, Context& c, Surface& s)
+{
+    std::lock_guard<std::recursive_mutex> lock(d.mutex);
+    if (!can_reclaim_copy_buffer(s))
+        return;
+    s.target->destination = nullptr;
+    c.copy_scratch.push_back(std::move(s.stable));
+}
+
+iris::StableBuffer& acquire_copy_destination(DriverData& d, Context& c, Surface& s)
+{
+    if (s.persistent_export)
+        return ensure_stable(d, s);
+    {
+        std::lock_guard<std::recursive_mutex> lock(d.mutex);
+        c.copy_scratch_idle = 0;
+        if (s.stable)
+            return *s.stable;
+        for (auto it = c.copy_scratch.begin(); it != c.copy_scratch.end(); ++it) {
+            const iris::Layout& layout = (*it)->layout();
+            if (layout.fourcc == s.fourcc && layout.width == s.width && layout.height == s.height
+                && layout.modifier == s.modifier) {
+                s.stable = std::move(*it);
+                c.copy_scratch.erase(it);
+                return *s.stable;
+            }
+        }
+    }
+    require_linear(d, s, "the stable buffer");
+    auto fresh = std::shared_ptr<iris::StableBuffer>(
+        iris::allocate_stable(d.render_fd, iris::stable_layout(s.fourcc, s.width, s.height)));
+    std::lock_guard<std::recursive_mutex> lock(d.mutex);
+    if (!s.stable)
+        s.stable = std::move(fresh);
+    return *s.stable;
+}
+
+void trim_copy_scratch(DriverData& d, Context& c, bool force = false)
+{
+    std::vector<std::shared_ptr<iris::StableBuffer>> discard;
+    {
+        std::lock_guard<std::recursive_mutex> lock(d.mutex);
+        if (c.copy_scratch.empty()) {
+            c.copy_scratch_idle = 0;
+            return;
+        }
+        if (!force && ++c.copy_scratch_idle < kCopyScratchIdleTrim)
+            return;
+        c.copy_scratch_idle = 0;
+        discard.swap(c.copy_scratch);
+    }
+    if (d.copier) {
+        for (const auto& buf : discard)
+            d.copier->forget(buf->id());
+    }
+}
+
 // Submit one AU for `surface` through `context`'s session. Sets the target's
 // publish policy from the surface's export history.
 //
@@ -97,10 +164,13 @@ void submit(DriverData& d, Context& c, Surface& s, const iris::codec::AccessUnit
     Surface& destination_surface = display ? *display : s;
     iris::TargetPtr& target = destination_surface.target;
     target->publish = publish_policy(d, destination_surface, *c.session);
-    if (target->publish != iris::Publish::Direct)
-        target->destination = &ensure_stable(d, destination_surface);
-    else
+    if (target->publish != iris::Publish::Direct) {
+        target->destination = &acquire_copy_destination(d, c, destination_surface);
+    } else {
         target->destination = nullptr;
+        reclaim_copy_buffer(d, c, destination_surface);
+        trim_copy_scratch(d, c);
+    }
     target->width = destination_surface.width;
     target->height = destination_surface.height;
     target->fourcc = destination_surface.fourcc;
@@ -1036,6 +1106,7 @@ VAStatus destroyContext(VADriverContextP ctx, VAContextID id)
                 s->owner = VA_INVALID_ID;
         }
         c->session.reset();
+        trim_copy_scratch(d, *c, /*force=*/true);
         return VA_STATUS_SUCCESS;
     });
 }
@@ -1140,6 +1211,7 @@ VAStatus beginPicture(VADriverContextP ctx, VAContextID id, VASurfaceID surface_
         if (s->target->frame && d.copier)
             d.copier->forget(s->target->frame->id());
         s->target->frame.reset();
+        reclaim_copy_buffer(d, *c, *s);
         d.trace("va begin_picture ctx=%u surface=%u", id, surface_id);
         return VA_STATUS_SUCCESS;
     });

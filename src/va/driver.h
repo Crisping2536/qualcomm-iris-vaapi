@@ -168,6 +168,13 @@ struct Context {
     VASurfaceID current = VA_INVALID_ID;
     iris::codec::Picture picture;
     iris::codec::AccessUnit au;
+    // Reusable StableBuffers reclaimed from non-persistent surfaces that fell
+    // back to Publish::Copy when live Direct headroom was temporarily
+    // exhausted. Keeps peak memory bounded by simultaneous Copy surfaces
+    // instead of every surface that ever spilled, while keeping GPU copy
+    // imports warm; trimmed once sustained Direct traffic needs none.
+    std::vector<std::shared_ptr<iris::StableBuffer>> copy_scratch;
+    unsigned copy_scratch_idle = 0;
 
     // Encode contexts: the translator and the V4L2 session are
     // separate objects; exactly one of translator/session and

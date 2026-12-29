@@ -348,6 +348,33 @@ void test_pool_sizing_keeps_small_geometry_at_the_client_count()
     CHECK(h.session->state() == SessionState::Streaming);
 }
 
+void test_pool_sizing_reserves_firmware_minimum_above_client_surfaces()
+{
+    // When firmware_min exceeds the 4-slot default margin (e.g. H.264/HEVC on
+    // Iris with firmware_min=10..15), pool sizing adds max(4, firmware_min)
+    // above the client's surfaces so Direct stays zero-copy while still
+    // reserving firmware_min slots for the decoder and STOP/LAST.
+    FakeConfig fc;
+    fc.firmware_min_capture = 10;
+    Harness h(fc, fast_options(), config(0)); // undeclared -> 17 + 10 = 27
+    std::vector<TargetPtr> pinned;
+    for (unsigned i = 0; i < 17; ++i) {
+        CHECK(h.session->can_publish_direct());
+        auto t = make_target();
+        h.submit(t);
+        h.session->wait(t);
+        CHECK(t->completed && t->frame);
+        pinned.push_back(t);
+    }
+    CHECK(h.fake->capture_allocated() == 27);
+    CHECK(h.session->capture_held() == 17);
+    CHECK(h.session->capture_queued() == 10);
+    CHECK(!h.session->can_publish_direct());
+    h.session->finish();
+    CHECK(h.session->state() == SessionState::Finished);
+    CHECK(h.session->stats().drains == 1);
+}
+
 void test_pool_sizing_floors_at_the_firmware_minimum_plus_headroom()
 {
     // A client that declares fewer surfaces than the firmware needs still
@@ -843,15 +870,15 @@ void test_finish_drains_and_refuses_submit()
 
 void test_drain_survives_a_client_that_pins_every_slot()
 {
-    // Reproduces FFmpeg at 1080p: no declared surfaces, fifteen created,
-    // every picture Direct. A fifteen-slot pool pinned them all and STOP had
-    // no buffer for LAST.
+    // Reproduces FFmpeg at 1080p: no declared surfaces (sized as 17),
+    // firmware_min=7 -> pool=17+7=24 so Direct clients pinning up to 17
+    // frames still leave firmware_min slots queued for STOP/LAST.
     FakeConfig fc;
     fc.firmware_min_capture = 7;
     Harness h(fc, fast_options(), config(0));
     h.submit(make_target());
     const unsigned pool = h.fake->capture_allocated();
-    CHECK(pool == 21);
+    CHECK(pool == 24);
 
     std::vector<TargetPtr> pinned;
     for (unsigned i = 0; i + 1 < pool; ++i) {
@@ -1543,6 +1570,8 @@ int main()
         { "pool sizing respects memory budget", test_pool_sizing_respects_memory_budget },
         { "pool sizing keeps small geometry at the client count",
             test_pool_sizing_keeps_small_geometry_at_the_client_count },
+        { "pool sizing reserves firmware minimum above client surfaces",
+            test_pool_sizing_reserves_firmware_minimum_above_client_surfaces },
         { "pool sizing floors at the firmware minimum plus headroom",
             test_pool_sizing_floors_at_the_firmware_minimum_plus_headroom },
         { "direct publish needs headroom over the firmware minimum",

@@ -43,11 +43,21 @@ constexpr unsigned kDirectHeadroom = 8;
 // FFmpeg's VA-API 1.x path declares no surfaces and creates its pool lazily.
 constexpr unsigned kUndeclaredSurfaceCount = 17;
 
+// V4L2_CID_MIN_BUFFERS_FOR_CAPTURE is the firmware's non-negotiable floor;
+// when absent (0), reserve 1 slot so STOP still has a CAPTURE buffer to
+// deliver V4L2_BUF_FLAG_LAST.
+unsigned capture_reserve(unsigned firmware_min)
+{
+    return firmware_min > 0 ? firmware_min : 1u;
+}
+
 unsigned capture_pool_wanted(unsigned declared_surfaces, unsigned firmware_min)
 {
     const unsigned surfaces = declared_surfaces > 0 ? declared_surfaces : kUndeclaredSurfaceCount;
-    const unsigned wanted = std::max(surfaces + 4, firmware_min + kDirectHeadroom);
-    return std::min(wanted, kMaxCapturePool);
+    const unsigned reserve = std::max(4u, capture_reserve(firmware_min));
+    const uint64_t wanted = std::max<uint64_t>(
+        static_cast<uint64_t>(surfaces) + reserve, static_cast<uint64_t>(firmware_min) + kDirectHeadroom);
+    return static_cast<unsigned>(std::min<uint64_t>(wanted, kMaxCapturePool));
 }
 
 // Compressed AU capacity when the caller has no better estimate: Chromium
@@ -59,14 +69,6 @@ unsigned default_au_capacity(unsigned width, unsigned height)
     if (area > 1920u * 1088u)
         return static_cast<unsigned>(std::min<uint64_t>(8u << 20, std::max<uint64_t>(2u << 20, area)));
     return 2u << 20;
-}
-
-// V4L2_CID_MIN_BUFFERS_FOR_CAPTURE is the firmware's non-negotiable floor;
-// when absent (0), reserve 1 slot so STOP still has a CAPTURE buffer to
-// deliver V4L2_BUF_FLAG_LAST.
-unsigned capture_reserve(unsigned firmware_min)
-{
-    return firmware_min > 0 ? firmware_min : 1u;
 }
 
 unsigned capture_pool_count(unsigned wanted, uint64_t frame_size, unsigned firmware_min, uint64_t budget)

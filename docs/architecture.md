@@ -126,14 +126,16 @@ chosen per surface from observed client behaviour.
 ```
 Session (one per VA context, one fd)
   owns  OUTPUT pool   : 4 MMAP slots, one access unit each
-  owns  CAPTURE pool  : N slots, N = min(max(surfaces + 4, firmware min + 8),
-                        kernel max) capped by the memory budget, budget =
-                        384 MiB, or 720 MiB when the kernel allocates CAPTURE
-                        from system memory (capture_sg). A client that
-                        declares no surfaces is sized as 17, because FFmpeg's
-                        VA-API 1.x path passes zero and then creates that
-                        many: a pool equal to the client's count leaves STOP
-                        no buffer for LAST (§4.3).
+  owns  CAPTURE pool  : N slots, N = min(max(surfaces + max(4, firmware min),
+                        firmware min + 8), kernel max) capped by the memory
+                        budget, budget = 384 MiB, or 720 MiB when the kernel
+                        allocates CAPTURE from system memory (capture_sg). A
+                        client that declares no surfaces is sized as 17,
+                        because FFmpeg's VA-API 1.x path passes zero and then
+                        creates that many: a pool equal to the client's count
+                        leaves STOP no buffer for LAST (§4.3), and a reserve
+                        smaller than firmware min forces Direct clients into
+                        Copy fallback at 1080p (§3.3).
                         MMAP (default): every slot EXPBUF'd once -> Frame.
                         DMABUF (Import): slot i carries the client buffer
                         queued for one picture; nothing is pre-queued and
@@ -185,7 +187,11 @@ When a CAPTURE completion arrives with a token that has a pending Surface:
   session stays on Copy for that pool configuration; when only the live
   reserve bound is reached, that picture uses Copy instead (releasing the
   slot immediately) and Direct resumes as soon as the client releases held
-  surfaces. At 8K that is the whole difference between
+  surfaces. Non-persistent surfaces borrow their temporary Copy buffer from a
+  per-context scratch pool (`Context::copy_scratch`) and return it when reused,
+  so peak memory tracks simultaneous Copy-fallback pictures rather than every
+  surface that ever spilled, and idle scratch buffers are released after
+  sustained Direct playback. At 8K that is the whole difference between
   the policies: the 384 MiB budget grants eight frames, which is the
   firmware minimum plus one, so Auto publishes Copy; with the patched
   kernel's `capture_sg=1` the same pool is 720 MiB and fifteen frames, and
@@ -395,7 +401,8 @@ Ordering facts learned on this firmware and kept verbatim:
   VA-API 1.x path declares zero surfaces and then creates fifteen for HEVC
   against a fifteen-slot pool; H.264's twelve survived a fourteen-slot one.
   The pool is sized from the client's declared count, or seventeen when it
-  declares none, plus four, so it always exceeds what the client can pin.
+  declares none, plus `max(4, firmware_min)`, so it keeps the firmware minimum
+  reserved even when the client pins its whole surface pool.
   `drain begin` records `queued`, `held` and `pool` for exactly this
   question.
 
