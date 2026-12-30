@@ -49,15 +49,16 @@ iris::Publish publish_policy(const DriverData& d, const Surface& surface, const 
     case iris::PublishOverride::Auto:
         break;
     }
-    if (!surface.persistent_export) {
+    if (!surface.persistent_export && !d.composed_export.load(std::memory_order_acquire)) {
         // Direct pins a CAPTURE frame until the client consumes the picture;
         // where the memory budget leaves no headroom, a lagging consumer can
         // pin every slot and stall the session (8K, FFmpeg's hwdownload
         // backlog). Copy releases the slot at the completion.
         return session.can_publish_direct() ? iris::Publish::Direct : iris::Publish::Copy;
     }
-    // A pre-exporting client (Chrome) gets its own buffer decoded into when
-    // the kernel and the session allow it, and the GPU copy otherwise.
+    // A pre-exporting client (Chrome) or composed-layer Wayland client
+    // (mpv --vo=dmabuf-wayland) expects a stable DMA-BUF per VASurfaceID:
+    // decode straight into it via Import when allowed, else Copy into it.
     return session.supports_import() ? iris::Publish::Import : iris::Publish::Copy;
 }
 

@@ -24,6 +24,7 @@ extern "C" {
 #include <va/va_vpp.h>
 }
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -308,6 +309,13 @@ struct DriverData {
     Capabilities capabilities;
     int render_fd = -1; // borrowed from the VA display
     std::unique_ptr<iris::CopyEngine> copier;
+    // Set once a client exports a linear surface with
+    // VA_EXPORT_SURFACE_COMPOSED_LAYERS (e.g. mpv --vo=dmabuf-wayland during
+    // format probing). Composed-layer Wayland direct-scanout clients cache one
+    // wl_buffer per VASurfaceID after its first decode and stop re-exporting,
+    // so the display uses stable per-surface backing (Import when supported,
+    // else Copy) instead of rotating MMAP Direct CAPTURE slots.
+    std::atomic<bool> composed_export { false };
 
     // The mutex guards the tables and the objects' scalar fields only. It is
     // never held across a session wait, drain or copy (architecture §7).

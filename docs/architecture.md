@@ -257,9 +257,16 @@ A context's surfaces must all carry the same modifier, and it cannot change
 while the context lives.
 
 `persistent_export` is set by `vaExportSurfaceHandle`, `vaAcquireBufferHandle`
-or a `DRM_PRIME_2` import when the surface has no token yet. It is never set
-by an environment variable. `V4L2_VA_PUBLISH=copy|direct|import` exists only
-to force a policy in diagnostics and is not read on the hot path.
+or a `DRM_PRIME_2` import when the surface has no token yet. Exporting any
+linear surface with `VA_EXPORT_SURFACE_COMPOSED_LAYERS` (the Wayland
+`linux-dmabuf` path used by clients such as `mpv --vo=dmabuf-wayland`, which
+cache one `wl_buffer` per `VASurfaceID` after its first decode and stop
+re-exporting) also records display-wide `composed_export` so subsequent decode
+surfaces keep a stable per-surface DMA-BUF (Import when qualified, else Copy),
+never swap through `copy_scratch`, and run `ensure_fenced_or_wait()` in
+decode-order mode. Neither flag is set by an environment variable.
+`V4L2_VA_PUBLISH=copy|direct|import` exists only to force a policy in
+diagnostics and is not read on the hot path.
 
 Whether Import is even offered comes from one place,
 `data/iris-codec-capabilities.json` (`publish_import` per codec), enforced

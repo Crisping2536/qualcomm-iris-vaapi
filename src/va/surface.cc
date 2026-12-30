@@ -687,13 +687,20 @@ VAStatus exportSurfaceHandle(VADriverContextP ctx, VASurfaceID id, uint32_t mem_
                 fd = s->target->frame->fd();
                 layout = s->target->frame->layout();
             } else {
-                // Before any decode, or a Copy surface: the stable buffer.
-                // Exporting before the first decode marks the surface
-                // persistent, and every later completion is copied into it.
+                // Before any decode, or a Copy/Import surface: the stable
+                // buffer. Exporting before the first decode marks the surface
+                // persistent; exporting a stable buffer under composed-layer
+                // Wayland scanout or explicit Import/Copy also binds it
+                // permanently to this surface so copy_scratch never swaps it.
                 auto& stable = ensure_stable(d, *s);
                 fd = stable.fd();
                 layout = stable.layout();
-                if (!s->target->completed && !s->persistent_export) {
+                const bool composed = !layout.compressed() && (flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS);
+                const bool mark_persistent = !s->target->completed || composed
+                    || d.composed_export.load(std::memory_order_acquire)
+                    || d.options.publish == iris::PublishOverride::Import
+                    || d.options.publish == iris::PublishOverride::Copy;
+                if (mark_persistent && !s->persistent_export) {
                     s->persistent_export = true;
                     persistent = true;
                 }
@@ -746,6 +753,8 @@ VAStatus exportSurfaceHandle(VADriverContextP ctx, VASurfaceID id, uint32_t mem_
                 desc.layers[i].offset[0] = i ? layout.chroma_offset() : layout.data_offset;
             }
         }
+        if (!layout.compressed() && (flags & VA_EXPORT_SURFACE_COMPOSED_LAYERS))
+            d.composed_export.store(true, std::memory_order_release);
         if (layout.compressed())
             d.trace("va export_surface id=%u persistent=%d source=%s fd=%d modifier=qcom_compressed planes=%u",
                 id, persistent ? 1 : 0, s->target->frame ? "frame" : "stable", desc.objects[0].fd,

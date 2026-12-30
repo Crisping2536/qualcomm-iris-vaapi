@@ -86,8 +86,12 @@ std::unique_ptr<iris::codec::Encoder> make_encoder(VAProfile profile, iris::Rate
 // before releasing idle fallback buffers back to the OS.
 constexpr unsigned kCopyScratchIdleTrim = 32;
 
-bool can_reclaim_copy_buffer(const Surface& s)
+bool can_reclaim_copy_buffer(const DriverData& d, const Context& c, const Surface& s)
 {
+    if (d.options.publish != iris::PublishOverride::Auto || d.composed_export.load(std::memory_order_acquire))
+        return false;
+    if (c.session && c.session->capture_memory() == iris::CaptureMemory::Import)
+        return false;
     return s.stable && !s.persistent_export && !s.target->pending && s.derived_images == 0
         && s.acquired_handles == 0 && !s.grain && s.stable.use_count() == 1;
 }
@@ -95,7 +99,7 @@ bool can_reclaim_copy_buffer(const Surface& s)
 void reclaim_copy_buffer(DriverData& d, Context& c, Surface& s)
 {
     std::lock_guard<std::recursive_mutex> lock(d.mutex);
-    if (!can_reclaim_copy_buffer(s))
+    if (!can_reclaim_copy_buffer(d, c, s))
         return;
     s.target->destination = nullptr;
     c.copy_scratch.push_back(std::move(s.stable));
@@ -103,20 +107,24 @@ void reclaim_copy_buffer(DriverData& d, Context& c, Surface& s)
 
 iris::StableBuffer& acquire_copy_destination(DriverData& d, Context& c, Surface& s)
 {
-    if (s.persistent_export)
-        return ensure_stable(d, s);
     {
         std::lock_guard<std::recursive_mutex> lock(d.mutex);
-        c.copy_scratch_idle = 0;
+        const bool keep_stable = s.persistent_export || d.composed_export.load(std::memory_order_acquire)
+            || d.options.publish == iris::PublishOverride::Import || d.options.publish == iris::PublishOverride::Copy
+            || (c.session && c.session->capture_memory() == iris::CaptureMemory::Import);
+        if (!keep_stable)
+            c.copy_scratch_idle = 0;
         if (s.stable)
             return *s.stable;
-        for (auto it = c.copy_scratch.begin(); it != c.copy_scratch.end(); ++it) {
-            const iris::Layout& layout = (*it)->layout();
-            if (layout.fourcc == s.fourcc && layout.width == s.width && layout.height == s.height
-                && layout.modifier == s.modifier) {
-                s.stable = std::move(*it);
-                c.copy_scratch.erase(it);
-                return *s.stable;
+        if (!keep_stable) {
+            for (auto it = c.copy_scratch.begin(); it != c.copy_scratch.end(); ++it) {
+                const iris::Layout& layout = (*it)->layout();
+                if (layout.fourcc == s.fourcc && layout.width == s.width && layout.height == s.height
+                    && layout.modifier == s.modifier) {
+                    s.stable = std::move(*it);
+                    c.copy_scratch.erase(it);
+                    return *s.stable;
+                }
             }
         }
     }
@@ -202,7 +210,9 @@ void submit(DriverData& d, Context& c, Surface& s, const iris::codec::AccessUnit
     // Copy sessions or stock kernels without capture_fence, settle the picture
     // synchronously. Display-order sessions stay asynchronous so the
     // firmware's reorder window does not stall every picture.
-    if (destination_surface.persistent_export && c.session->mode() == iris::SessionMode::DecodeOrder) {
+    if (target->publish != iris::Publish::Direct
+        && (destination_surface.persistent_export || d.composed_export.load(std::memory_order_acquire))
+        && c.session->mode() == iris::SessionMode::DecodeOrder) {
         try {
             c.session->ensure_fenced_or_wait(target);
         } catch (const iris::Error&) {

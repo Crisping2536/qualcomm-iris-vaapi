@@ -33,6 +33,7 @@ extern "C" {
 #include <unistd.h>
 #include <va/va.h>
 #include <va/va_backend.h>
+#include <va/va_drmcommon.h>
 }
 
 namespace {
@@ -417,6 +418,114 @@ void test_copy_scratch_reuses_and_trims_transient_fallback_buffers()
     check(forgot_scratch, "trimmed scratch buffer was forgotten by CopyEngine");
 }
 
+void test_composed_export_uses_import_and_fences_without_reclaiming()
+{
+    // A separate-layers format probe (mpv --vo=gpu / gpu-next, FFmpeg, Kodi)
+    // must NOT flip composed_export; decode stays Direct and asynchronous.
+    {
+        Harness h(/*decode_order=*/true, /*persistent_export=*/false, iris::PublishOverride::Auto,
+            /*capture_fence=*/true);
+        auto probe = h.add_surface(5, /*persistent_export=*/false);
+        probe->width = 128;
+        probe->height = 128;
+        probe->stable = make_memfd_stable(128, 128);
+        VADRMPRIMESurfaceDescriptor desc = {};
+        check(va::exportSurfaceHandle(&h.ctx, 5, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                  VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &desc)
+                == VA_STATUS_SUCCESS,
+            "separate-layers probe export succeeds");
+        for (uint32_t i = 0; i < desc.num_objects; ++i)
+            close(desc.objects[i].fd);
+        check(!h.d.composed_export.load(), "separate-layers probe does not enable composed_export");
+
+        check(h.submit_idr(h.surf_id) == VA_STATUS_SUCCESS, "Direct bring-up after separate-layers probe");
+        check(h.d.contexts.at(h.ctx_id)->session->capture_memory() == iris::CaptureMemory::Mmap,
+            "separate-layers client stays on MMAP Direct");
+    }
+
+    // A composed-layers format probe (mpv --vo=dmabuf-wayland) sets
+    // composed_export so non-persistent decode surfaces automatically pick
+    // Import, keep their own StableBuffer across reuse, and run
+    // ensure_fenced_or_wait() on vaEndPicture.
+    {
+        Harness h(/*decode_order=*/true, /*persistent_export=*/false, iris::PublishOverride::Auto,
+            /*capture_fence=*/true);
+        auto ctx = h.d.contexts.at(h.ctx_id);
+
+        auto probe = h.add_surface(5, /*persistent_export=*/false);
+        probe->width = 128;
+        probe->height = 128;
+        probe->stable = make_memfd_stable(128, 128);
+        VADRMPRIMESurfaceDescriptor probe_desc = {};
+        check(va::exportSurfaceHandle(&h.ctx, 5, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                  VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, &probe_desc)
+                == VA_STATUS_SUCCESS,
+            "composed-layers probe export succeeds");
+        for (uint32_t i = 0; i < probe_desc.num_objects; ++i)
+            close(probe_desc.objects[i].fd);
+        check(h.d.composed_export.load(), "composed-layers probe enables composed_export");
+
+        // Decode surface has persistent_export=false initially (post-decode
+        // export like mpv), pre-seeded with a memfd StableBuffer for host tests.
+        h.surface->stable = make_memfd_stable(1920, 1080);
+        const uint64_t stable_id = h.surface->stable->id();
+
+        check(h.submit_idr(h.surf_id) == VA_STATUS_SUCCESS, "composed-layers bring-up vaEndPicture succeeds");
+        check(ctx->session->capture_memory() == iris::CaptureMemory::Import,
+            "composed-layers client opens CAPTURE in Import memory");
+        h.fake->tick(1);
+        ctx->session->service();
+        check(!h.surface->target->pending && h.surface->target->completed, "composed-layers frame 1 completed");
+
+        // Post-decode export hands out the surface's StableBuffer and binds
+        // persistent_export=true.
+        VADRMPRIMESurfaceDescriptor frame_desc = {};
+        check(va::exportSurfaceHandle(&h.ctx, h.surf_id, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                  VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, &frame_desc)
+                == VA_STATUS_SUCCESS,
+            "post-decode composed-layers export succeeds");
+        for (uint32_t i = 0; i < frame_desc.num_objects; ++i)
+            close(frame_desc.objects[i].fd);
+        check(h.surface->persistent_export, "post-decode composed-layers export marks surface persistent");
+
+        // Reusing the surface must keep the exact same StableBuffer (never
+        // reclaimed into copy_scratch) and fence it before vaEndPicture returns.
+        h.fake->stall(true);
+        check(h.submit_idr(h.surf_id) == VA_STATUS_SUCCESS, "composed-layers frame 2 fenced on vaEndPicture");
+        check(h.surface->stable != nullptr && h.surface->stable->id() == stable_id,
+            "composed-layers surface keeps the exact same StableBuffer on reuse");
+        check(ctx->copy_scratch.empty(), "composed-layers StableBuffer is never reclaimed into copy_scratch");
+        check(h.fake->capture_queued() == 1, "composed-layers frame 2 DMA-BUF is QBUF'd and fenced");
+        check(h.copier->copies == 0, "composed-layers Import performed zero copies");
+        h.fake->stall(false);
+    }
+
+    // Explicit PublishOverride::Direct still overrides composed_export.
+    {
+        Harness h(/*decode_order=*/true, /*persistent_export=*/false, iris::PublishOverride::Direct,
+            /*capture_fence=*/true);
+        h.d.composed_export.store(true);
+        check(h.submit_idr(h.surf_id) == VA_STATUS_SUCCESS, "explicit Direct overrides composed_export");
+        check(h.d.contexts.at(h.ctx_id)->session->capture_memory() == iris::CaptureMemory::Mmap,
+            "explicit Direct keeps MMAP CAPTURE pool");
+    }
+
+    // Explicit PublishOverride::Copy never reclaims a surface's StableBuffer
+    // into copy_scratch even before the surface is marked persistent.
+    {
+        Harness h(/*decode_order=*/true, /*persistent_export=*/false, iris::PublishOverride::Copy);
+        auto ctx = h.d.contexts.at(h.ctx_id);
+        h.surface->stable = make_memfd_stable(1920, 1080);
+        const uint64_t stable_id = h.surface->stable->id();
+        check(va::beginPicture(&h.ctx, h.ctx_id, h.surf_id) == VA_STATUS_SUCCESS,
+            "explicit Copy beginPicture keeps StableBuffer");
+        check(h.surface->stable != nullptr && h.surface->stable->id() == stable_id,
+            "explicit Copy StableBuffer is not reclaimed");
+        check(ctx->copy_scratch.empty(), "explicit Copy does not populate copy_scratch");
+        ctx->current = VA_INVALID_ID;
+    }
+}
+
 } // namespace
 
 int main()
@@ -429,6 +538,7 @@ int main()
     test_copy_still_waits_even_with_capture_fence();
     test_av1_non_showable_grain_guards();
     test_copy_scratch_reuses_and_trims_transient_fallback_buffers();
+    test_composed_export_uses_import_and_fences_without_reclaiming();
     if (failures) {
         std::cerr << failures << " va-end-picture-sync check(s) failed\n";
         return 1;
