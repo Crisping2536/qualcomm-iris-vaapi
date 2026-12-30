@@ -26,9 +26,9 @@
 # Environment:
 #   IRIS_REMOTE_HOST   ssh destination (required)
 #   IRIS_REMOTE_ROOT   remote checkout, relative to the remote home
-#                      (default iris-vaapi-lab/src)
+#                      (default .cache/iris-vaapi/src)
 #   IRIS_REMOTE_RUNS   remote directory for run artifacts, relative to the
-#                      remote home (default iris-vaapi-lab/runs)
+#                      remote home (default .cache/iris-vaapi/runs)
 #   IRIS_GATE_ALLOW_EMPTY_OUTPUT=1
 #                      permit a command that deliberately prints nothing.
 #                      By default an empty guarded child stdout is refused:
@@ -66,8 +66,8 @@ done
 [ -n "$host" ] || fail "IRIS_REMOTE_HOST is required"
 [ "$#" -gt 0 ] || { usage; fail "no command given after --"; }
 
-remote_root=${IRIS_REMOTE_ROOT:-iris-vaapi-lab/src}
-remote_runs=${IRIS_REMOTE_RUNS:-iris-vaapi-lab/runs}
+remote_root=${IRIS_REMOTE_ROOT:-.cache/iris-vaapi/src}
+remote_runs=${IRIS_REMOTE_RUNS:-.cache/iris-vaapi/runs}
 case $remote_root in /*|*..*) fail "IRIS_REMOTE_ROOT must be a relative path without '..'" ;; esac
 case $remote_runs in /*|*..*) fail "IRIS_REMOTE_RUNS must be a relative path without '..'" ;; esac
 

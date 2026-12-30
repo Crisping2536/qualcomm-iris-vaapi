@@ -27,7 +27,7 @@
 #                            (default <checkout>/build/src)
 #   LIBVA_V4L2_ENCODER_PATH  forced encoder node; resolved by name otherwise
 #   IRIS_ENCODE_B_DIR        scratch directory (default $IRIS_LAB_ROOT or
-#                            ~/iris-vaapi-lab/tmp)
+#                            ~/.cache/iris-vaapi/tmp)
 #   IRIS_ENCODE_B_FRAMES     frames (default 300)
 #   IRIS_ENCODE_B_SIZE       WxH (default 1280x720)
 #   IRIS_ENCODE_B_SSIM_MIN   mean SSIM floor (default 0.90)
@@ -37,7 +37,7 @@ set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 . "$root/test/lib/iris-env.sh"
 
-scratch=${IRIS_ENCODE_B_DIR:-${IRIS_LAB_ROOT:-$HOME/iris-vaapi-lab/tmp}}
+scratch=${IRIS_ENCODE_B_DIR:-$(iris_lab_root)/tmp}
 mkdir -p "$scratch"
 work=$(mktemp -d "$scratch/iris-encode-b.XXXXXX")
 trap 'rm -rf "$work"' 0 1 2 15

@@ -23,7 +23,7 @@
 #   LIBVA_DRIVERS_PATH      directory holding the driver to measure
 #                           (default <checkout>/build/src)
 #   IRIS_ENCODE_LATENCY_DIR scratch directory (default $IRIS_LAB_ROOT or
-#                           ~/iris-vaapi-lab/tmp)
+#                           ~/.cache/iris-vaapi/tmp)
 #   IRIS_ENCODE_FRAMES      frames (default 300)
 #   IRIS_ENCODE_SIZE        WxH (default 1920x1080)
 #   IRIS_ENCODE_CODEC       h264 or hevc (default h264)
@@ -33,7 +33,7 @@ set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
 . "$root/test/lib/iris-env.sh"
 
-scratch=${IRIS_ENCODE_LATENCY_DIR:-${IRIS_LAB_ROOT:-$HOME/iris-vaapi-lab/tmp}}
+scratch=${IRIS_ENCODE_LATENCY_DIR:-$(iris_lab_root)/tmp}
 mkdir -p "$scratch"
 work=$(mktemp -d "$scratch/iris-encode-latency.XXXXXX")
 trap 'rm -rf "$work"' 0 1 2 15

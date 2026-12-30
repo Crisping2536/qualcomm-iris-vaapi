@@ -61,20 +61,22 @@ assert_rejected whitespace 'Lab/iris bad'
 assert_rejected newline "$(printf 'Lab/iris\nbad')"
 assert_rejected single-segment '.'
 
-: >"$calls"
-if PATH="$scratch/bin:$PATH" \
-    IRIS_REMOTE_HOST=shim \
-    IRIS_REMOTE_ROOT='Projects/iris-vaapi-lab/src' \
-    IRIS_SOURCE_COMMIT=0000000000000000000000000000000000000000 \
-    IRIS_TRACKED_SOURCE_SHA256=1111111111111111111111111111111111111111111111111111111111111111 \
-    sh "$deploy" \
-    >"$scratch/out" 2>"$scratch/err"; then
-    echo 'FAIL command shim unexpectedly let deploy complete' >&2
-    exit 1
-fi
-if ! grep -Fxq ssh "$calls"; then
-    echo 'FAIL safe relative root did not reach ssh after validation' >&2
-    exit 1
-fi
+for safe in '.cache/iris-vaapi/src' 'Projects/iris-vaapi/src'; do
+    : >"$calls"
+    if PATH="$scratch/bin:$PATH" \
+        IRIS_REMOTE_HOST=shim \
+        IRIS_REMOTE_ROOT="$safe" \
+        IRIS_SOURCE_COMMIT=0000000000000000000000000000000000000000 \
+        IRIS_TRACKED_SOURCE_SHA256=1111111111111111111111111111111111111111111111111111111111111111 \
+        sh "$deploy" \
+        >"$scratch/out" 2>"$scratch/err"; then
+        echo "FAIL command shim unexpectedly let deploy complete: $safe" >&2
+        exit 1
+    fi
+    if ! grep -Fxq ssh "$calls"; then
+        echo "FAIL safe relative root did not reach ssh after validation: $safe" >&2
+        exit 1
+    fi
+done
 
 echo 'PASS deploy root validation rejects destructive paths before ssh/rsync'

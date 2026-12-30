@@ -34,7 +34,7 @@ gates the resulting shared object with `ldd -r`. It rejects absolute,
 dot-relative, parent-relative, whitespace-containing and shell-active
 `IRIS_REMOTE_ROOT` values before the `rsync --delete` command can contact the
 target. The remote lab directory is durable and defaults to
-`$HOME/iris-vaapi-lab` (`IRIS_LAB_ROOT` overrides it); downloaded Fluster
+`$HOME/.cache/iris-vaapi` (`IRIS_LAB_ROOT` overrides it); downloaded Fluster
 resources and Qualcomm test tools stay there rather than under a disposable
 scratch directory.
 
@@ -64,7 +64,7 @@ path check above is what closes that gap.
 To re-check a deployed artifact later:
 
 ```sh
-cd "$HOME/iris-vaapi-lab/src"
+cd "$HOME/.cache/iris-vaapi/src"
 python3 test/remote/provenance.py verify \
   --manifest build/iris-vaapi-provenance.json \
   --artifact build/src/v4l2_drv_video.so
@@ -87,7 +87,7 @@ resolved node for a run with `LIBVA_V4L2_VIDEO_PATH`.
 After deployment, run the short positive oracle before external corpora:
 
 ```sh
-ssh "$IRIS_REMOTE_HOST" 'cd "$HOME/iris-vaapi-lab/src" && \
+ssh "$IRIS_REMOTE_HOST" 'cd "$HOME/.cache/iris-vaapi/src" && \
   . ./test/lib/iris-env.sh && device=$(iris_resolve_device) && \
   LIBVA_DRIVER_NAME=v4l2 \
   LIBVA_DRIVERS_PATH=$PWD/build/src \
@@ -109,7 +109,7 @@ status, the guard state and the source commit next to the command's output:
 
 ```sh
 IRIS_REMOTE_HOST=your-tablet-host test/remote/gate.sh \
-    --out "$HOME/iris-vaapi-lab/artifacts/gstreamer" \
+    --out "$HOME/.cache/iris-vaapi/artifacts/gstreamer" \
     -- sh test/target/iris-gstreamer-gate.sh --clip CLIP
 ```
 
@@ -138,10 +138,10 @@ Back up both slots before touching either. A slot is 96 MiB, so keep the
 copies on the target rather than in the repository:
 
 ```sh
-mkdir -p ~/iris-vaapi-lab/rollback
-sudo dd if=/dev/disk/by-partlabel/boot_a of=~/iris-vaapi-lab/rollback/boot_a.img bs=1M
-sudo dd if=/dev/disk/by-partlabel/boot_b of=~/iris-vaapi-lab/rollback/boot_b.img bs=1M
-sha256sum ~/iris-vaapi-lab/rollback/boot_*.img
+mkdir -p ~/.cache/iris-vaapi/rollback
+sudo dd if=/dev/disk/by-partlabel/boot_a of=~/.cache/iris-vaapi/rollback/boot_a.img bs=1M
+sudo dd if=/dev/disk/by-partlabel/boot_b of=~/.cache/iris-vaapi/rollback/boot_b.img bs=1M
+sha256sum ~/.cache/iris-vaapi/rollback/boot_*.img
 ```
 
 The slot carries an `ANDROID!` header: kernel size and load address, a zero
@@ -154,10 +154,10 @@ cmdline differs from the one that boots today is a different experiment.
 Flashing is a readback-verified write, not a blind `dd`:
 
 ```sh
-sudo dd if=~/iris-vaapi-lab/rollback/boot_734_sheng.img \
+sudo dd if=~/.cache/iris-vaapi/rollback/boot_734_sheng.img \
     of=/dev/disk/by-partlabel/boot_b bs=1M conv=fsync
 sudo dd if=/dev/disk/by-partlabel/boot_b bs=1M count=<image-size-in-MiB> \
-    | cmp - ~/iris-vaapi-lab/rollback/boot_734_sheng.img
+    | cmp - ~/.cache/iris-vaapi/rollback/boot_734_sheng.img
 ```
 
 `cmp` must print nothing. Then set the slot active, reboot, and confirm
@@ -413,11 +413,11 @@ own VA display and driver trace:
 
 ```sh
 IRIS_REMOTE_HOST=your-tablet-host test/remote/gate.sh \
-    --out ~/iris-vaapi-lab/artifacts/run-8k \
+    --out ~/.cache/iris-vaapi/artifacts/run-8k \
     -- env IRIS_8K_DIR=/path/to/8k-clips sh test/target/iris-8k-gate.sh
 
 IRIS_REMOTE_HOST=your-tablet-host test/remote/gate.sh \
-    --out ~/iris-vaapi-lab/artifacts/run-two-player \
+    --out ~/.cache/iris-vaapi/artifacts/run-two-player \
     -- env IRIS_TWO_PLAYER_CLIP_A=/path/to/a.mp4 \
         IRIS_TWO_PLAYER_CLIP_B=/path/to/b.mp4 sh test/target/iris-two-player-gate.sh
 ```

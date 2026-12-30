@@ -14,9 +14,9 @@ set -eu
 root=${1:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}
 test_dir="$root/test"
 shader_dir="$root/src/iris/vpp/shaders"
-# Host-only self-tests create temporary fixtures. Keep them under the project's
-# scratch root, not /tmp, unless the caller names a different directory.
-: "${IRIS_TEST_SCRATCH_ROOT:=$HOME/iris-vaapi-lab/tmp}"
+# Host-only self-tests create small temporary fixtures and remove them on exit.
+# Use TMPDIR (/tmp) by default so running checks never creates directories in $HOME.
+: "${IRIS_TEST_SCRATCH_ROOT:=${TMPDIR:-/tmp}}"
 export IRIS_TEST_SCRATCH_ROOT
 mkdir -p "$IRIS_TEST_SCRATCH_ROOT"
 failures=0

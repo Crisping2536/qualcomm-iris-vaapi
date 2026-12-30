@@ -15,9 +15,15 @@ set -eu
 . "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/../lib/iris-env.sh"
 
 root=${1:-$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)}
-: "${IRIS_AV1_INSTALL_DIR:=$HOME/iris-vaapi-lab/tmp/av1-install-tu}"
-scratch=$IRIS_AV1_INSTALL_DIR
-mkdir -p "$scratch"
+if [ -n "${IRIS_AV1_INSTALL_DIR:-}" ]; then
+    scratch=$IRIS_AV1_INSTALL_DIR
+    mkdir -p "$scratch"
+else
+    scratch_base=${IRIS_TEST_SCRATCH_ROOT:-${TMPDIR:-/tmp}}
+    mkdir -p "$scratch_base"
+    scratch=$(mktemp -d "$scratch_base/av1-install-tu.XXXXXX")
+    trap 'rm -rf "$scratch"' EXIT HUP INT TERM
+fi
 fixture="$root/test/fixtures/av1-two-frame-tu.obu"
 
 if ! command -v ffmpeg >/dev/null 2>&1; then

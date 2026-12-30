@@ -44,16 +44,18 @@ assert_rejected traversal 'iris/../tools'
 assert_rejected whitespace 'iris/iris bad'
 assert_rejected shell 'iris/iris;touch-pwned'
 
-: >"$calls"
-if PATH="$scratch/bin:$PATH" IRIS_REMOTE_HOST=shim \
-    IRIS_LAB_ROOT='Projects/iris-vaapi-lab' sh "$setup" \
-    >"$scratch/out" 2>"$scratch/err"; then
-    echo 'FAIL command shim unexpectedly let setup complete' >&2
-    exit 1
-fi
-grep -Fxq ssh "$calls" || {
-    echo 'FAIL safe lab root did not reach ssh after validation' >&2
-    exit 1
-}
+for safe in '.cache/iris-vaapi' 'Projects/iris-vaapi'; do
+    : >"$calls"
+    if PATH="$scratch/bin:$PATH" IRIS_REMOTE_HOST=shim \
+        IRIS_LAB_ROOT="$safe" sh "$setup" \
+        >"$scratch/out" 2>"$scratch/err"; then
+        echo "FAIL command shim unexpectedly let setup complete: $safe" >&2
+        exit 1
+    fi
+    grep -Fxq ssh "$calls" || {
+        echo "FAIL safe lab root did not reach ssh after validation: $safe" >&2
+        exit 1
+    }
+done
 
 echo 'PASS setup lab-root validation rejects unsafe paths before ssh'

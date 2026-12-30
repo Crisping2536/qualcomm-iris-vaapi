@@ -53,7 +53,7 @@ if [ -z "$render" ]; then
 fi
 [ -n "$render" ] && [ -c "$render" ] || { echo "FAIL no MSM render node (set IRIS_RENDER_DEVICE)" >&2; exit 2; }
 
-scratch=${IRIS_TEST_SCRATCH_ROOT:-$HOME/iris-vaapi-lab/tmp}
+scratch=${IRIS_TEST_SCRATCH_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/iris-vaapi/tmp}
 mkdir -p "$scratch"
 work=$(mktemp -d "$scratch/vpp-p010.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM

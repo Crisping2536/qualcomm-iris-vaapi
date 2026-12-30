@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: xinyang <xinyang@localhost>
+From: phxinyang <phxinyang@users.noreply.github.com>
 Date: Wed, 18 Nov 2026 12:00:00 +0800
 Subject: [PATCH] media: iris: do not mark a PSC LAST completion as an error (7.3.4)
 

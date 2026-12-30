@@ -957,7 +957,7 @@ Offered by default, `V4L2_VA_UBWC=0` disables it; gate
 `d843e7b8-f05f-4d2d-885d-cdb0fac5b139`, module
 `1323d58a…f66a5` (the series adds no kernel patch), decoder `/dev/video17`
 resolved by `iris_driver`, encoder `/dev/video18`. The run used the build-tree
-driver `/home/xinyang/iris-vaapi-lab/src/build/src/v4l2_drv_video.so`, sha256
+driver `build/src/v4l2_drv_video.so`, sha256
 `5592247a…533`; the installed driver still holds `d15ff198…b7a`, and the
 same gate passes on it with the previous source.
 

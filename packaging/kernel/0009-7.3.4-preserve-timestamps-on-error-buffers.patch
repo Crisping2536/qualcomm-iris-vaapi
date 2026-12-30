@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: xinyang <xinyang@localhost>
+From: phxinyang <phxinyang@users.noreply.github.com>
 Date: Sun, 16 Nov 2026 19:00:00 +0800
 Subject: [PATCH] media: iris: preserve timestamps on error buffers (7.3.4)
 

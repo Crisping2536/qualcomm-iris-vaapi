@@ -23,7 +23,7 @@ fail() {
     exit 1
 }
 
-lab=${IRIS_LAB_ROOT:-$HOME/iris-vaapi-lab}
+lab=$(iris_lab_root)
 resources=$lab/tools/fluster/resources/JCT-VC-HEVC_V1
 driver=''
 while [ "$#" -gt 0 ]; do

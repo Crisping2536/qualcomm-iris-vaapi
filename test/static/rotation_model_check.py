@@ -179,9 +179,8 @@ BILINEAR_CASES = [
 
 
 def scratch():
-    """Lab scratch before the system default: this tree keeps media off /tmp."""
-    for candidate in (os.environ.get("IRIS_TEST_SCRATCH_ROOT"), os.environ.get("TMPDIR"),
-                      os.path.expanduser("~/iris-vaapi-lab/tmp")):
+    """Use IRIS_TEST_SCRATCH_ROOT or TMPDIR when set, else the system temp dir."""
+    for candidate in (os.environ.get("IRIS_TEST_SCRATCH_ROOT"), os.environ.get("TMPDIR")):
         if candidate and os.path.isdir(candidate):
             return candidate
     return None

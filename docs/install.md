@@ -10,7 +10,7 @@ artifact has passed the codec matrix and soak gates, install it into libva's
 configured system driver directory together with the diagnostic commands:
 
 ```sh
-cd "$HOME/iris-vaapi-lab/src"
+cd "${XDG_CACHE_HOME:-$HOME/.cache}/iris-vaapi/src"
 sudo ./scripts/install-system.sh build
 ```
 

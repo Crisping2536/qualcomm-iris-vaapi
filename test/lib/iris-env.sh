@@ -28,13 +28,23 @@ iris_resolve_device() {
         return 0
     fi
     if command -v v4l2-ctl >/dev/null 2>&1; then
+        fallback=''
+        count=0
         for candidate in /dev/video*; do
             [ -c "$candidate" ] || continue
-            if v4l2-ctl -d "$candidate" --info 2>/dev/null | grep -q 'iris_driver'; then
+            info=$(v4l2-ctl -d "$candidate" --info 2>/dev/null || true)
+            printf '%s\n' "$info" | grep -q 'Driver name.*iris_driver' || continue
+            count=$((count + 1))
+            fallback=$candidate
+            if printf '%s\n' "$info" | grep -Eq 'Card type.*[Dd]ecoder'; then
                 printf '%s\n' "$candidate"
                 return 0
             fi
         done
+        if [ "$count" -eq 1 ]; then
+            printf '%s\n' "$fallback"
+            return 0
+        fi
     fi
     echo 'FAIL no /dev/video* node reports iris_driver; set LIBVA_V4L2_VIDEO_PATH only after checking the node' >&2
     return 1
@@ -65,10 +75,15 @@ iris_resolve_encoder() {
     return 1
 }
 
+# iris_lab_root: echo the durable target-lab directory (disk-backed XDG cache
+# by default; IRIS_LAB_ROOT overrides it).
+iris_lab_root() {
+    printf '%s\n' "${IRIS_LAB_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/iris-vaapi}"
+}
+
 # iris_artifact_dir <name>: echo a durable directory for logs and media.
 iris_artifact_dir() {
-    lab=${IRIS_LAB_ROOT:-$HOME/iris-vaapi-lab}
-    printf '%s/artifacts/%s\n' "$lab" "$1"
+    printf '%s/artifacts/%s\n' "$(iris_lab_root)" "$1"
 }
 
 # iris_require_media_pin <dir>: refuse a media directory whose clips are not

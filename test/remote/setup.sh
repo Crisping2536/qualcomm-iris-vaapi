@@ -13,7 +13,7 @@
 # Environment:
 #   IRIS_REMOTE_HOST   ssh destination   (required)
 #   IRIS_LAB_ROOT      remote lab root, relative to the remote home
-#                      (default iris-vaapi-lab)
+#                      (default .cache/iris-vaapi)
 #   IRIS_LEGACY_TOOLS  optional existing tools directory on the remote host
 #                      whose v4l-video-test-app / fluster checkouts are moved
 #                      into the lab instead of cloned again
@@ -25,7 +25,7 @@ if [ -z "$host" ]; then
     echo 'FAIL IRIS_REMOTE_HOST is required for remote setup' >&2
     exit 2
 fi
-lab_root=${IRIS_LAB_ROOT:-iris-vaapi-lab}
+lab_root=${IRIS_LAB_ROOT:-.cache/iris-vaapi}
 fail_lab_root() {
     echo "FAIL unsafe IRIS_LAB_ROOT: '$lab_root'" >&2
     exit 1
@@ -95,13 +95,22 @@ fi
 # recorded /dev/video17, which is now the camera subsystem). Resolve it by
 # driver name instead of hardcoding a number.
 node=''
+fallback=''
+count=0
 for candidate in /dev/video*; do
     [ -c "\$candidate" ] || continue
-    if v4l2-ctl -d "\$candidate" --info 2>/dev/null | grep -q 'iris_driver'; then
+    info=\$(v4l2-ctl -d "\$candidate" --info 2>/dev/null || true)
+    printf '%s\n' "\$info" | grep -q 'Driver name.*iris_driver' || continue
+    count=\$((count + 1))
+    fallback="\$candidate"
+    if printf '%s\n' "\$info" | grep -Eq 'Card type.*[Dd]ecoder'; then
         node="\$candidate"
         break
     fi
 done
+if [ -z "\$node" ] && [ "\$count" -eq 1 ]; then
+    node="\$fallback"
+fi
 if [ -z "\$node" ]; then
     echo "FAIL no /dev/video* node reports iris_driver" >&2
     exit 1
