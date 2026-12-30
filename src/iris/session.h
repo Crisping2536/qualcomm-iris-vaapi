@@ -131,14 +131,10 @@ public:
     // Whether an Import target can still be honoured: decode-order output,
     // and the CAPTURE pool (if built) is in Import memory.
     bool supports_import() const;
-    // Direct pins one CAPTURE frame per unconsumed picture, and the driver
-    // cannot see that queue, so the pool needs headroom over the firmware
-    // minimum. Where the memory budget leaves none, Copy releases the slot at
-    // the completion instead.
-    bool can_publish_direct() const
-    {
-        return pool_.capture_count() == 0 || pool_.capture_count() >= direct_min_pool_;
-    }
+    // Direct pins one CAPTURE frame per unconsumed picture, so both the static
+    // pool size and the live unpinned count need headroom over the firmware
+    // minimum. When either is exhausted, Copy releases the slot at completion.
+    bool can_publish_direct() const;
     // Scripted tests only: pretend the codec is not in the capability table.
     void set_import_allowed_for_test(bool allowed)
     {
@@ -236,7 +232,7 @@ private:
     Trace trace_;
     SlotPool pool_;
     // 0 before the CAPTURE pool is sized; see can_publish_direct().
-    unsigned direct_min_pool_ = 0;
+    unsigned firmware_min_ = 0;
     SessionMode mode_ = SessionMode::DisplayOrder;
     SessionState state_ = SessionState::Configured;
     SessionStats stats_;
@@ -290,7 +286,7 @@ private:
     // bound from the last progress, not from the call: a drain or
     // reconfigure that took 500 ms is progress, not a stall.
     uint64_t progress_ = 0;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     void* dump_ = nullptr;
 };
 

@@ -201,6 +201,141 @@ void test_direct_publish_needs_headroom_over_the_firmware_minimum()
     CHECK(!h.session->can_publish_direct());
 }
 
+void test_direct_publish_falls_back_when_live_headroom_is_exhausted()
+{
+    // A 1080p undeclared pool (21 slots, firmware_min=4) passes the static
+    // headroom check, but once the client pins 17 Direct frames only the four
+    // firmware-minimum slots remain. Direct must pause so the next picture
+    // falls back to Copy and keeps the CAPTURE queue above firmware_min, then
+    // resume as soon as a pinned frame is released.
+    FakeConfig fc;
+    fc.firmware_min_capture = 4;
+    Harness h(fc, fast_options(), config(0));
+
+    std::vector<TargetPtr> pinned;
+    for (unsigned i = 0; i < 17; ++i) {
+        CHECK(h.session->can_publish_direct());
+        auto t = make_target();
+        h.submit(t);
+        h.session->wait(t);
+        CHECK(t->completed && t->frame);
+        pinned.push_back(t);
+    }
+    CHECK(h.fake->capture_allocated() == 21);
+    CHECK(h.session->capture_held() == 17);
+    CHECK(!h.session->can_publish_direct());
+
+    // Publishing the next picture as Copy completes without consuming the
+    // reserved firmware-minimum CAPTURE slots, and finish() drains cleanly.
+    Layout layout = stable_layout(VA_FOURCC_NV12, 1920, 1080);
+    const int fd = memfd_create("stable-fallback", 0);
+    CHECK(fd >= 0 && ftruncate(fd, layout.size) == 0);
+    StableBuffer stable(fd, layout.size, MemoryOrigin::DmaHeap, layout);
+    auto copy_target = make_target();
+    copy_target->publish = Publish::Copy;
+    copy_target->destination = &stable;
+    h.submit(copy_target);
+    h.session->wait(copy_target);
+    CHECK(copy_target->completed && !copy_target->frame);
+    h.session->service();
+    CHECK(h.session->capture_queued() >= 4);
+
+    // Releasing one pinned surface restores live headroom for Direct.
+    pinned.pop_back();
+    CHECK(h.session->can_publish_direct());
+
+    // Re-pin the 17th slot so finish() drains at the exact reserve floor
+    // (held=17, queued=4, !can_publish_direct()).
+    auto repinned = make_target();
+    h.submit(repinned);
+    h.session->wait(repinned);
+    CHECK(repinned->completed && repinned->frame);
+    pinned.push_back(repinned);
+    CHECK(h.session->capture_held() == 17);
+    CHECK(!h.session->can_publish_direct());
+
+    h.session->finish();
+    CHECK(h.session->state() == SessionState::Finished);
+    CHECK(h.session->stats().drains == 1);
+}
+
+void test_direct_publish_counts_pending_direct_targets()
+{
+    // Pending Direct pictures have not completed yet, but each will pin a
+    // CAPTURE slot on completion; a burst of rapid submits must not overcommit
+    // past the firmware-minimum reserve.
+    FakeConfig fc;
+    fc.firmware_min_capture = 4;
+    Harness h(fc, fast_options(), config(0));
+
+    // Pin 16 completed Direct frames (pool=21, reserve=4 -> 1 slot left).
+    std::vector<TargetPtr> pinned;
+    for (unsigned i = 0; i < 16; ++i) {
+        CHECK(h.session->can_publish_direct());
+        auto t = make_target();
+        h.submit(t);
+        h.session->wait(t);
+        pinned.push_back(t);
+    }
+    CHECK(h.fake->capture_allocated() == 21);
+    CHECK(h.session->capture_held() == 16);
+    CHECK(h.session->can_publish_direct());
+
+    // An in-flight Copy picture releases its slot at completion and must not
+    // count against live Direct headroom.
+    Layout layout = stable_layout(VA_FOURCC_NV12, 1920, 1080);
+    const int fd = memfd_create("stable-inflight-copy", 0);
+    CHECK(fd >= 0 && ftruncate(fd, layout.size) == 0);
+    StableBuffer stable(fd, layout.size, MemoryOrigin::DmaHeap, layout);
+    auto pending_copy = make_target();
+    pending_copy->publish = Publish::Copy;
+    pending_copy->destination = &stable;
+    h.submit(pending_copy);
+    CHECK(pending_copy->pending);
+    CHECK(h.session->can_publish_direct());
+    h.session->wait(pending_copy);
+    CHECK(pending_copy->completed && !pending_copy->frame);
+
+    // Submitting one more Direct picture leaves it pending in flight (not yet
+    // waited); committed = 16 held + 1 pending = 17, so the next picture must
+    // fall back to Copy immediately.
+    auto pending_direct = make_target();
+    h.submit(pending_direct);
+    CHECK(pending_direct->pending);
+    CHECK(!h.session->can_publish_direct());
+
+    // Releasing the pending Direct target before completion restores headroom.
+    h.session->release(pending_direct);
+    CHECK(h.session->can_publish_direct());
+
+    // Re-submitting and waiting pins the 17th slot and pauses Direct again.
+    auto pinned_last = make_target();
+    h.submit(pinned_last);
+    h.session->wait(pinned_last);
+    pinned.push_back(pinned_last);
+    CHECK(!h.session->can_publish_direct());
+}
+
+void test_direct_publish_reserves_one_slot_when_firmware_min_is_absent()
+{
+    // When V4L2_CID_MIN_BUFFERS_FOR_CAPTURE is absent (0), reserve floors at 1
+    // so STOP still has a CAPTURE slot for LAST.
+    FakeConfig fc;
+    fc.firmware_min_capture = 0;
+    Harness h(fc, fast_options(), config(8));
+    CHECK(h.session->can_publish_direct()); // count == 0 before configure
+    std::vector<TargetPtr> pinned;
+    for (unsigned i = 0; i < 11; ++i) {
+        CHECK(h.session->can_publish_direct());
+        auto t = make_target();
+        h.submit(t);
+        h.session->wait(t);
+        pinned.push_back(t);
+    }
+    CHECK(h.fake->capture_allocated() == 12);
+    CHECK(!h.session->can_publish_direct());
+}
+
 void test_pool_sizing_keeps_small_geometry_at_the_client_count()
 {
     // 1920x1088 NV12 is 3 MiB per frame, so the 384 MiB budget is far above
@@ -211,6 +346,33 @@ void test_pool_sizing_keeps_small_geometry_at_the_client_count()
     h.submit(t);
     CHECK(h.fake->capture_allocated() == 20);
     CHECK(h.session->state() == SessionState::Streaming);
+}
+
+void test_pool_sizing_reserves_firmware_minimum_above_client_surfaces()
+{
+    // When firmware_min exceeds the 4-slot default margin (e.g. H.264/HEVC on
+    // Iris with firmware_min=10..15), pool sizing adds max(4, firmware_min)
+    // above the client's surfaces so Direct stays zero-copy while still
+    // reserving firmware_min slots for the decoder and STOP/LAST.
+    FakeConfig fc;
+    fc.firmware_min_capture = 10;
+    Harness h(fc, fast_options(), config(0)); // undeclared -> 17 + 10 = 27
+    std::vector<TargetPtr> pinned;
+    for (unsigned i = 0; i < 17; ++i) {
+        CHECK(h.session->can_publish_direct());
+        auto t = make_target();
+        h.submit(t);
+        h.session->wait(t);
+        CHECK(t->completed && t->frame);
+        pinned.push_back(t);
+    }
+    CHECK(h.fake->capture_allocated() == 27);
+    CHECK(h.session->capture_held() == 17);
+    CHECK(h.session->capture_queued() == 10);
+    CHECK(!h.session->can_publish_direct());
+    h.session->finish();
+    CHECK(h.session->state() == SessionState::Finished);
+    CHECK(h.session->stats().drains == 1);
 }
 
 void test_pool_sizing_floors_at_the_firmware_minimum_plus_headroom()
@@ -708,15 +870,15 @@ void test_finish_drains_and_refuses_submit()
 
 void test_drain_survives_a_client_that_pins_every_slot()
 {
-    // Reproduces FFmpeg at 1080p: no declared surfaces, fifteen created,
-    // every picture Direct. A fifteen-slot pool pinned them all and STOP had
-    // no buffer for LAST.
+    // Reproduces FFmpeg at 1080p: no declared surfaces (sized as 17),
+    // firmware_min=7 -> pool=17+7=24 so Direct clients pinning up to 17
+    // frames still leave firmware_min slots queued for STOP/LAST.
     FakeConfig fc;
     fc.firmware_min_capture = 7;
     Harness h(fc, fast_options(), config(0));
     h.submit(make_target());
     const unsigned pool = h.fake->capture_allocated();
-    CHECK(pool == 21);
+    CHECK(pool == 24);
 
     std::vector<TargetPtr> pinned;
     for (unsigned i = 0; i + 1 < pool; ++i) {
@@ -1408,10 +1570,18 @@ int main()
         { "pool sizing respects memory budget", test_pool_sizing_respects_memory_budget },
         { "pool sizing keeps small geometry at the client count",
             test_pool_sizing_keeps_small_geometry_at_the_client_count },
+        { "pool sizing reserves firmware minimum above client surfaces",
+            test_pool_sizing_reserves_firmware_minimum_above_client_surfaces },
         { "pool sizing floors at the firmware minimum plus headroom",
             test_pool_sizing_floors_at_the_firmware_minimum_plus_headroom },
         { "direct publish needs headroom over the firmware minimum",
             test_direct_publish_needs_headroom_over_the_firmware_minimum },
+        { "direct publish falls back when live headroom is exhausted",
+            test_direct_publish_falls_back_when_live_headroom_is_exhausted },
+        { "direct publish counts pending direct targets",
+            test_direct_publish_counts_pending_direct_targets },
+        { "direct publish reserves one slot when firmware min is absent",
+            test_direct_publish_reserves_one_slot_when_firmware_min_is_absent },
         { "direct publish holds slot until release", test_direct_publish_holds_slot_until_release },
         { "copy publish releases slot immediately", test_copy_publish_releases_slot_immediately },
         { "late completion after release is dropped", test_late_completion_after_release_is_dropped },

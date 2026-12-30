@@ -22,9 +22,11 @@
 #include "../../src/va/driver.h"
 #include "fake_device.h"
 
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <vector>
 
 extern "C" {
 #include <sys/mman.h>
@@ -57,8 +59,9 @@ class CountingCopy final : public iris::CopyEngine {
 public:
     const char* name() const override { return "cpu"; }
     void copy(iris::StableBuffer&, iris::Frame&) override { ++copies; }
-    void forget(uint64_t) override { }
+    void forget(uint64_t id) override { forgotten.push_back(id); }
     unsigned copies = 0;
+    std::vector<uint64_t> forgotten;
 };
 
 struct Harness {
@@ -333,6 +336,87 @@ void test_av1_non_showable_grain_guards()
     check(rejected, "queue_grain still validates showable hidden AV1 frame");
 }
 
+void test_copy_scratch_reuses_and_trims_transient_fallback_buffers()
+{
+    Harness h(/*decode_order=*/true, /*persistent_export=*/false, iris::PublishOverride::Auto);
+    auto ctx = h.d.contexts.at(h.ctx_id);
+
+    // Pre-seed surface 10 (non-persistent) with a memfd-backed StableBuffer as
+    // if it previously fell back to Copy. Reusing it for a Direct picture must
+    // reclaim that buffer into Context::copy_scratch rather than leaving it
+    // pinned on the surface.
+    auto scratch = make_memfd_stable(1920, 1080);
+    const uint64_t scratch_id = scratch->id();
+    h.surface->stable = std::move(scratch);
+
+    check(h.submit_idr(h.surf_id) == VA_STATUS_SUCCESS, "Direct picture reclaims transient stable buffer");
+    check(va::syncSurface(&h.ctx, h.surf_id) == VA_STATUS_SUCCESS, "sync reclaimed surface");
+    check(h.surface->stable == nullptr && h.surface->target->frame != nullptr,
+        "surface returned to Direct has no pinned StableBuffer");
+    check(ctx->copy_scratch.size() == 1 && ctx->copy_scratch[0]->id() == scratch_id,
+        "reclaimed StableBuffer is parked in Context::copy_scratch");
+
+    // Pool is 8 + 4 = 12 with firmware_min = 4 -> live Direct cap is 8 slots.
+    // Surface 10 already holds 1 Direct slot; pin 7 more so live headroom hits
+    // the reserve floor and the next surface spills to Copy.
+    std::vector<VASurfaceID> pinned = { h.surf_id };
+    for (unsigned i = 0; i < 7; ++i) {
+        const VASurfaceID id = 20 + i;
+        h.add_surface(id, /*persistent_export=*/false);
+        check(h.submit_idr(id) == VA_STATUS_SUCCESS, "pin Direct slot");
+        check(va::syncSurface(&h.ctx, id) == VA_STATUS_SUCCESS, "sync pinned Direct slot");
+        pinned.push_back(id);
+    }
+    check(!ctx->session->can_publish_direct(), "live Direct headroom is exhausted at 8/12 slots");
+
+    // A fresh non-persistent surface spilling to Copy borrows the exact parked
+    // buffer from copy_scratch without allocating a new one.
+    auto spill = h.add_surface(30, /*persistent_export=*/false);
+    check(h.submit_idr(30) == VA_STATUS_SUCCESS, "Copy fallback picture succeeds");
+    check(va::syncSurface(&h.ctx, 30) == VA_STATUS_SUCCESS, "sync Copy fallback picture");
+    check(spill->stable != nullptr && spill->stable->id() == scratch_id,
+        "Copy fallback reused the parked StableBuffer from copy_scratch");
+    check(ctx->copy_scratch.empty(), "copy_scratch is empty while borrowed");
+    check(h.copier->copies == 1, "Copy engine published the spilled picture");
+
+    // A surface with an active derived image must NOT have its StableBuffer
+    // reclaimed on beginPicture (the derived image aliases its mapping).
+    spill->derived_images = 1;
+    check(va::beginPicture(&h.ctx, h.ctx_id, 30) == VA_STATUS_SUCCESS, "beginPicture with derived image");
+    check(spill->stable != nullptr && spill->stable->id() == scratch_id,
+        "derived_images > 0 protects StableBuffer from reclamation");
+    check(ctx->copy_scratch.empty(), "protected StableBuffer not moved to copy_scratch");
+    // Cancel the started picture cleanly by finishing it as Copy, then clear
+    // derived_images so reclamation works once the view is destroyed.
+    ctx->current = VA_INVALID_ID;
+    spill->derived_images = 0;
+
+    // A persistent_export surface's StableBuffer is never reclaimed either.
+    auto persistent = h.add_surface(31, /*persistent_export=*/true);
+    const uint64_t persistent_id = persistent->stable->id();
+    check(va::beginPicture(&h.ctx, h.ctx_id, 31) == VA_STATUS_SUCCESS, "beginPicture on persistent surface");
+    check(persistent->stable != nullptr && persistent->stable->id() == persistent_id,
+        "persistent_export StableBuffer is never reclaimed");
+    ctx->current = VA_INVALID_ID;
+
+    // Release one pinned Direct surface so headroom resumes, then reuse `spill`
+    // for sustained Direct pictures: its buffer returns to copy_scratch and is
+    // trimmed (with copier->forget) once idle for 32 consecutive Direct frames.
+    ctx->session->release(h.d.surfaces.at(pinned.back())->target);
+    h.d.surfaces.at(pinned.back())->target->frame.reset();
+    check(ctx->session->can_publish_direct(), "releasing a Direct surface restores headroom");
+
+    for (unsigned i = 0; i < 32; ++i) {
+        check(h.submit_idr(30) == VA_STATUS_SUCCESS, "sustained Direct picture after spill");
+        check(va::syncSurface(&h.ctx, 30) == VA_STATUS_SUCCESS, "sync sustained Direct picture");
+    }
+    check(spill->stable == nullptr, "reused surface stays on Direct without StableBuffer");
+    check(ctx->copy_scratch.empty(), "idle copy_scratch is trimmed after 32 consecutive Direct pictures");
+    const bool forgot_scratch = std::find(h.copier->forgotten.begin(), h.copier->forgotten.end(), scratch_id)
+        != h.copier->forgotten.end();
+    check(forgot_scratch, "trimmed scratch buffer was forgotten by CopyEngine");
+}
+
 } // namespace
 
 int main()
@@ -344,6 +428,7 @@ int main()
     test_import_with_capture_fence_returns_once_qbufd();
     test_copy_still_waits_even_with_capture_fence();
     test_av1_non_showable_grain_guards();
+    test_copy_scratch_reuses_and_trims_transient_fallback_buffers();
     if (failures) {
         std::cerr << failures << " va-end-picture-sync check(s) failed\n";
         return 1;
