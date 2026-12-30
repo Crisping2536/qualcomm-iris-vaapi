@@ -401,6 +401,16 @@ va_end_picture_sync_test = executable(
              '-DVA_DRIVER_INIT_FUNC=' + va_driver_init_func])
 test('va-end-picture-sync', va_end_picture_sync_test)
 
+# AV1Dpb Path A2: adaptive lazy 1-frame defer and zero-wait on-demand flush
+# fallback through the real VA entry points against FakeDevice.
+va_av1_defer_test = executable(
+  'va-av1-defer-test',
+  files('unit/va-av1-defer-test.cc', 'unit/fake_device.cc') + va_driver_sources,
+  dependencies: [iris_core_dep],
+  cpp_args: ['-Wall', '-Wextra', '-std=c++20',
+             '-DVA_DRIVER_INIT_FUNC=' + va_driver_init_func])
+test('va-av1-defer', va_av1_defer_test)
+
 # Hardware-independent regression guards for the browser-facing queue and
 # stable-export invariants. The integration probe above remains opt-in because
 # hosts without /dev/video nodes cannot execute it.

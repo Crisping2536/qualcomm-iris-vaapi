@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
 //
-// AV1 translator with an internal eight-slot DPB. Every vaEndPicture
-// produces a complete temporal unit immediately: when all eight reference
-// slots are live, the previous uncommitted picture is replayed as a hidden
-// NOSHOW frame inside the same temporal unit before the shown frame.
+// AV1 translator with an internal eight-slot DPB and adaptive 1-frame defer:
+// pictures with a free reference slot or all-slot reset emit immediately. When
+// all eight slots are still live (and film grain is not active), the picture is
+// held for one frame so a pipelined successor's ref_frame_map names the exact
+// evicted slot (single-completion, zero-replay fast path). If a client syncs,
+// exports, reads, reuses, or destroys the held surface before a successor
+// arrives, flush() submits it immediately with refresh=0 and transfers it to
+// pending_ so the successor falls back cleanly to the 2-completion hidden
+// install replay path without waiting.
 //
 // make_av1() remains the one-line rollback path to the former translator.
 

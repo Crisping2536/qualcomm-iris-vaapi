@@ -518,6 +518,7 @@ VAStatus run_vpp(DriverData& d, Context& c, VAContextID ctx_id, VASurfaceID dst_
     // output it lands in, and the rectangle of its own surface it samples.
     struct Layer {
         std::shared_ptr<Surface> surface;
+        std::shared_ptr<Context> owner;
         std::shared_ptr<iris::Session> session;
         Pixels pixels;
         VARectangle rect = {};
@@ -532,6 +533,7 @@ VAStatus run_vpp(DriverData& d, Context& c, VAContextID ctx_id, VASurfaceID dst_
     // while this picture is running must not pull the buffer out from under
     // the import.
     std::shared_ptr<Surface> source;
+    std::shared_ptr<Context> source_owner;
     std::shared_ptr<iris::Session> source_session;
     {
         std::lock_guard<std::recursive_mutex> lock(d.mutex);
@@ -548,9 +550,12 @@ VAStatus run_vpp(DriverData& d, Context& c, VAContextID ctx_id, VASurfaceID dst_
             iris::require((source->fourcc == VA_FOURCC_NV12 || source->fourcc == VA_FOURCC_P010)
                     && (target->fourcc == VA_FOURCC_NV12 || target->fourcc == VA_FOURCC_P010),
                 "VPP input and output must each be NV12 or P010", VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
-        // A pending decode has neither a frame nor a stable buffer yet; its
-        // pixels arrive at the wait below.
-        iris::require(source->target->pending || source->target->frame || source->stable,
+        source_owner = owner_of(d, *source);
+        const bool source_held = source_owner
+            && source_owner->held_surface_id.load(std::memory_order_acquire) == job.source;
+        // A pending or held decode has neither a frame nor a stable buffer
+        // yet; its pixels arrive at the flush/wait below.
+        iris::require(source_held || source->target->pending || source->target->frame || source->stable,
             "VPP source holds no pixels", VA_STATUS_ERROR_OPERATION_FAILED);
 
         // A surface region is the crop: the kernel samples inside that
@@ -605,7 +610,11 @@ VAStatus run_vpp(DriverData& d, Context& c, VAContextID ctx_id, VASurfaceID dst_
                                     : ov_fourcc == target->fourcc,
                 "the overlay is the output's format or a packed RGBA/BGRA surface",
                 VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT);
-            iris::require(layer.surface->target->pending || layer.surface->target->frame || layer.surface->stable,
+            layer.owner = owner_of(d, *layer.surface);
+            const bool layer_held = layer.owner
+                && layer.owner->held_surface_id.load(std::memory_order_acquire) == blend.source;
+            iris::require(layer_held || layer.surface->target->pending || layer.surface->target->frame
+                    || layer.surface->stable,
                 "the overlay surface holds no pixels", VA_STATUS_ERROR_OPERATION_FAILED);
             layer.rect = blend.output_region;
             const VARectangle& rect = layer.rect;
@@ -643,19 +652,21 @@ VAStatus run_vpp(DriverData& d, Context& c, VAContextID ctx_id, VASurfaceID dst_
             }
         }
 
-        // Captured under the lock; the waits themselves happen below, outside
+        // Captured under the lock; flushes and waits happen below, outside
         // it (architecture §7: never hold the mutex across a session wait).
-        const auto source_owner = owner_of(d, *source);
         source_session = source_owner ? source_owner->session : nullptr;
-        for (Layer& layer : layers) {
-            const auto overlay_owner = owner_of(d, *layer.surface);
-            layer.session = overlay_owner ? overlay_owner->session : nullptr;
-        }
+        for (Layer& layer : layers)
+            layer.session = layer.owner ? layer.owner->session : nullptr;
     }
 
+    if (source_owner)
+        flush_held_if(d, *source_owner, job.source, source);
     wait_for_pixels(source, source_session);
-    for (Layer& layer : layers)
-        wait_for_pixels(layer.surface, layer.session);
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (layers[i].owner)
+            flush_held_if(d, *layers[i].owner, blends[i].source, layers[i].surface);
+        wait_for_pixels(layers[i].surface, layers[i].session);
+    }
     {
         std::lock_guard<std::recursive_mutex> lock(d.mutex);
         require_linear(d, *source, "video processing");
@@ -1087,6 +1098,11 @@ VAStatus destroyContext(VADriverContextP ctx, VAContextID id)
             d.trace("va destroy_context id=%u entrypoint=videoproc", id);
             return VA_STATUS_SUCCESS;
         }
+        try {
+            flush_held_any(d, *c);
+        } catch (const std::exception&) {
+            // Session may already be failed; still finish and retire context.
+        }
         unsigned pending = 0;
         for (auto& s : owned)
             pending += s->rendering() ? 1 : 0;
@@ -1115,7 +1131,10 @@ VAStatus destroyContext(VADriverContextP ctx, VAContextID id)
             for (auto& s : owned)
                 s->owner = VA_INVALID_ID;
         }
-        c->session.reset();
+        {
+            std::lock_guard<std::mutex> translate(c->translate_mutex);
+            c->session.reset();
+        }
         trim_copy_scratch(d, *c, /*force=*/true);
         return VA_STATUS_SUCCESS;
     });
@@ -1127,6 +1146,8 @@ VAStatus beginPicture(VADriverContextP ctx, VAContextID id, VASurfaceID surface_
         auto& d = data(ctx);
         std::shared_ptr<Context> c;
         std::shared_ptr<Surface> s;
+        std::shared_ptr<Context> previous;
+        bool same_owner = false;
         {
             std::lock_guard<std::recursive_mutex> lock(d.mutex);
             c = context(d, id);
@@ -1150,25 +1171,35 @@ VAStatus beginPicture(VADriverContextP ctx, VAContextID id, VASurfaceID surface_
                 // context and uploads exact surfaces, and its transcode
                 // creates an exact context over aligned decode surfaces.
             }
+            if (s->owner != VA_INVALID_ID && s->owner != id)
+                previous = owner_of(d, *s);
+            else if (s->owner == id)
+                same_owner = true;
+        }
+        // Flush any translator-held picture on this surface outside d.mutex
+        // before ownership changes or the surface target is released.
+        if (previous)
+            flush_held_if(d, *previous, surface_id, s);
+        else if (same_owner && !c->encoding() && !c->video_proc())
+            flush_held_if(d, *c, surface_id, s);
+
+        {
+            std::lock_guard<std::recursive_mutex> lock(d.mutex);
+            iris::require(c->current == VA_INVALID_ID, "picture already in progress", VA_STATUS_ERROR_OPERATION_FAILED);
+            // Re-read previous owner under d.mutex in case another thread moved
+            // the surface while flush_held_if() ran outside the table lock.
+            previous = (s->owner != VA_INVALID_ID && s->owner != id) ? owner_of(d, *s) : nullptr;
             // The processor scales either sample width; run_vpp checks that the
             // source and this target agree on it.
             // A surface may move between contexts (FFmpeg's pool); it just
-            // becomes the new context's target. A pending picture on another
-            // context is released there first.
-            if (s->owner != VA_INVALID_ID && s->owner != id) {
-                if (auto previous = owner_of(d, *s); previous && previous->session) {
-                    if (c->encoding()) {
-                        // A decoded surface handed straight to the encoder is
-                        // a dependency, not a reuse: FFmpeg's transcode does
-                        // not call vaSyncSurface between the two. Keep the
-                        // picture and let endPicture wait for it; releasing
-                        // here dropped the completion and encoded an unpainted
-                        // buffer.
-                        s->pixels_session = previous->session;
-                    } else {
-                        previous->session->release(s->target);
-                    }
-                }
+            // becomes the new context's target.
+            if (previous && previous->session && c->encoding()) {
+                // A decoded surface handed straight to the encoder is a
+                // dependency, not a reuse: FFmpeg's transcode does not call
+                // vaSyncSurface between the two. Keep the picture and let
+                // endPicture wait for it; releasing here dropped the completion
+                // and encoded an unpainted buffer.
+                s->pixels_session = previous->session;
             }
             s->owner = id;
             c->current = surface_id;
@@ -1205,6 +1236,8 @@ VAStatus beginPicture(VADriverContextP ctx, VAContextID id, VASurfaceID surface_
                 c->picture.surface_id = surface_id;
             }
         }
+        if (previous && previous->session && !c->encoding())
+            previous->session->release(s->target);
         if (c->video_proc()) {
             d.trace("va begin_picture ctx=%u surface=%u entrypoint=videoproc", id, surface_id);
             return VA_STATUS_SUCCESS;
@@ -1402,14 +1435,15 @@ VAStatus endPicture(VADriverContextP ctx, VAContextID id)
         auto& d = data(ctx);
         std::shared_ptr<Context> c;
         std::shared_ptr<Surface> s;
+        VASurfaceID current = VA_INVALID_ID;
         {
             std::lock_guard<std::recursive_mutex> lock(d.mutex);
             c = context(d, id);
             iris::require(c->current != VA_INVALID_ID, "endPicture outside a picture", VA_STATUS_ERROR_OPERATION_FAILED);
-            s = surface(d, c->current);
+            current = c->current;
+            c->current = VA_INVALID_ID;
+            s = surface(d, current);
         }
-        const VASurfaceID current = c->current;
-        c->current = VA_INVALID_ID;
         if (c->encoding()) {
             // The client named the target buffer in its picture parameters;
             // nothing about the context decides it.
@@ -1562,43 +1596,150 @@ VAStatus endPicture(VADriverContextP ctx, VAContextID id)
             return run_vpp(d, *c, id, current, s);
         // The VA buffers referenced by c->picture stay valid until the
         // client destroys them, which VA forbids before vaEndPicture returns.
-        try {
+        // Hold translate_mutex across translate() and submit() so a concurrent
+        // vaSyncSurface on a released held surface cannot observe
+        // held_surface_id cleared before submit() marks its Target pending.
+        std::shared_ptr<Surface::GrainJob> grain;
+        {
             std::lock_guard<std::mutex> translate(c->translate_mutex);
-            c->translator->translate(c->picture, c->au);
-        } catch (const iris::Error&) {
-            s->failed = true;
-            throw;
-        }
-        d.trace("va end_picture ctx=%u surface=%u bytes=%zu seq_start=%d", id, current, c->au.bytes.size(),
-            c->au.sequence_start ? 1 : 0);
-        if (d.options.hardware_grain) {
-            // The firmware applies the grain and writes the grained picture,
-            // so the completion belongs on current_display_picture. Resolve
-            // it before the submit: a malformed pair must fail here, not
-            // after the AU is with the firmware.
-            auto display = grain_display(d, *c, s);
-            if (display) {
-                const auto& p = *static_cast<const VADecPictureParameterBufferAV1*>(c->picture.parameters);
-                d.trace("va grain hw surface=%u display=%u", current, p.current_display_picture);
+            struct HeldIdGuard {
+                Context& c;
+                ~HeldIdGuard()
+                {
+                    if (c.translator)
+                        c.held_surface_id.store(c.translator->held_surface(), std::memory_order_release);
+                }
+            } held_guard { *c };
+            // Validate hardware grain display surface before translate()/submit()
+            // so a malformed pair fails without advancing DPB state or dropping a
+            // released held picture.
+            std::shared_ptr<Surface> hw_display;
+            if (d.options.hardware_grain)
+                hw_display = grain_display(d, *c, s);
+
+            iris::codec::AccessUnit followup;
+            bool has_followup = false;
+            try {
+                c->translator->translate(c->picture, c->au);
+                has_followup = c->translator->take_followup(followup);
+            } catch (const iris::Error&) {
+                s->failed = true;
+                throw;
             }
-            submit(d, *c, *s, c->au, display.get());
-            return VA_STATUS_SUCCESS;
-        }
-        // The display surface has to know a blend is coming before the
-        // picture does, and the blend itself runs here: the client recycles
-        // current_frame at its next submit, so the pixels are gone by then.
-        const auto grain = queue_grain(d, *c, s);
-        try {
-            submit(d, *c, *s, c->au);
-        } catch (...) {
-            if (grain)
-                abandon_grain(d, grain);
-            throw;
+            // Pre-exporting clients (Chrome's VaapiVideoDecoder) hand their
+            // cached DMA-BUF straight to the compositor after vaEndPicture
+            // without calling vaSyncSurface or vaExportSurfaceHandle again.
+            // Never leave a pre-exported surface held across vaEndPicture.
+            // Composed-layer Wayland clients (mpv --vo=dmabuf-wayland) export
+            // every frame after decode, so their surfaces can safely defer and
+            // flush on demand if exported before the successor arrives.
+            const bool must_submit_now = s->persistent_export && !d.composed_export.load(std::memory_order_acquire);
+            if (c->au.deferred) {
+                if (!must_submit_now || !c->translator->flush(c->au)) {
+                    d.trace("va end_picture ctx=%u surface=%u bytes=0 seq_start=0", id, current);
+                    return VA_STATUS_SUCCESS;
+                }
+            } else if (c->au.released_surface != VA_INVALID_ID) {
+                const VASurfaceID released_id = c->au.released_surface;
+                std::shared_ptr<Surface> released;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(d.mutex);
+                    auto it = d.surfaces.find(released_id);
+                    if (it != d.surfaces.end())
+                        released = it->second;
+                }
+                if (released) {
+                    try {
+                        submit(d, *c, *released, c->au);
+                    } catch (...) {
+                        released->failed = true;
+                        throw;
+                    }
+                }
+                d.trace("va end_picture ctx=%u surface=%u bytes=%zu seq_start=%d", id, released_id,
+                    c->au.bytes.size(), c->au.sequence_start ? 1 : 0);
+                if (!has_followup) {
+                    if (!must_submit_now || c->translator->held_surface() != current
+                        || !c->translator->flush(c->au)) {
+                        return VA_STATUS_SUCCESS;
+                    }
+                } else {
+                    c->au = std::move(followup);
+                }
+            }
+            d.trace("va end_picture ctx=%u surface=%u bytes=%zu seq_start=%d", id, current, c->au.bytes.size(),
+                c->au.sequence_start ? 1 : 0);
+            if (d.options.hardware_grain) {
+                if (hw_display) {
+                    const auto& p = *static_cast<const VADecPictureParameterBufferAV1*>(c->picture.parameters);
+                    d.trace("va grain hw surface=%u display=%u", current, p.current_display_picture);
+                }
+                try {
+                    submit(d, *c, *s, c->au, hw_display.get());
+                } catch (...) {
+                    s->failed = true;
+                    throw;
+                }
+                return VA_STATUS_SUCCESS;
+            }
+            // The display surface has to know a blend is coming before the
+            // picture does, and the blend itself runs here: the client recycles
+            // current_frame at its next submit, so the pixels are gone by then.
+            grain = queue_grain(d, *c, s);
+            try {
+                submit(d, *c, *s, c->au);
+            } catch (...) {
+                if (grain)
+                    abandon_grain(d, grain);
+                s->failed = true;
+                throw;
+            }
         }
         if (grain)
             finish_grain(d, grain, c->session, s->target);
         return VA_STATUS_SUCCESS;
     });
 }
+
+void flush_held_if(DriverData& d, Context& c, VASurfaceID only_id, std::shared_ptr<Surface> preloaded)
+{
+    const VASurfaceID cached = c.held_surface_id.load(std::memory_order_acquire);
+    if (cached == VA_INVALID_ID || (only_id != VA_INVALID_ID && cached != only_id))
+        return;
+    std::lock_guard<std::mutex> translate(c.translate_mutex);
+    if (!c.translator || !c.session) {
+        c.held_surface_id.store(VA_INVALID_ID, std::memory_order_release);
+        return;
+    }
+    const VASurfaceID held_id = c.translator->held_surface();
+    if (held_id == VA_INVALID_ID || (only_id != VA_INVALID_ID && held_id != only_id)) {
+        c.held_surface_id.store(held_id, std::memory_order_release);
+        return;
+    }
+    iris::codec::AccessUnit au;
+    if (!c.translator->flush(au)) {
+        c.held_surface_id.store(c.translator->held_surface(), std::memory_order_release);
+        return;
+    }
+    std::shared_ptr<Surface> s = std::move(preloaded);
+    if (!s) {
+        std::lock_guard<std::recursive_mutex> lock(d.mutex);
+        auto it = d.surfaces.find(au.released_surface);
+        if (it != d.surfaces.end())
+            s = it->second;
+    }
+    if (s) {
+        try {
+            submit(d, c, *s, au);
+        } catch (...) {
+            s->failed = true;
+            c.held_surface_id.store(c.translator->held_surface(), std::memory_order_release);
+            throw;
+        }
+    }
+    c.held_surface_id.store(c.translator->held_surface(), std::memory_order_release);
+}
+
+void flush_held_any(DriverData& d, Context& c) { flush_held_if(d, c, VA_INVALID_ID); }
 
 } // namespace va

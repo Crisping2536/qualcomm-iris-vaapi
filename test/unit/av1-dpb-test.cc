@@ -263,20 +263,22 @@ void test_slot_exhaustion_and_install()
         check(!out.bytes.empty(), "inter frame produces bytes");
     }
 
-    // Frame 9 names all eight surfaces: no slot is free, so this picture is
-    // decoded without refreshing anything and kept as the pending reference.
+    // Frame 9 names all eight surfaces: no slot is free, so A2 defers it into
+    // held_ until either the successor arrives (fast path, 0 replays) or the
+    // client demands its pixels (on-demand flush -> pending_ fallback).
     auto full = params(108, false, 8);
     for (unsigned i = 0; i < kSlots; ++i)
         full.ref_frame_map[i] = 100 + i;
     for (unsigned i = 0; i < 7; ++i)
         full.ref_frame_idx[i] = 0;
     translate(full, *t, out);
-    check(!out.deferred, "full-DPB frame is still submitted immediately");
-    check(out.completions == 1, "full-DPB frame has no install replay yet");
+    check(out.deferred, "full-DPB frame is deferred into held_");
+    check(out.bytes.empty(), "deferred frame emits no bytes yet");
+    check(t->held_surface() == 108, "held_surface reports deferred surface");
 
-    // Frame 10 drops its reference to slot 1 but still names the pending
-    // frame's surface (108). The pending picture is replayed as a hidden
-    // install frame in one two-FRAME temporal unit.
+    // Fast path: Frame 10 drops its reference to slot 1 and names 108 in slot 7.
+    // held_ (108) is released in a single 1-completion TU with exact refresh=0x02,
+    // and Frame 10 is returned as a 1-completion followup TU with refresh=0x80.
     auto p = params(109, false, 9);
     for (unsigned i = 0; i < kSlots; ++i)
         p.ref_frame_map[i] = 100 + i;
@@ -285,25 +287,78 @@ void test_slot_exhaustion_and_install()
     for (unsigned i = 0; i < 7; ++i)
         p.ref_frame_idx[i] = 0;
     translate(p, *t, out);
-    check(!out.deferred, "full-DPB frame is submitted immediately");
-    check(out.completions == 2, "install unit declares two completions");
-    const auto u = obus(out.bytes);
-    unsigned frames = 0;
-    for (const auto& o : u)
-        if (o.type == 6)
-            ++frames;
-    check(frames == 2, "install unit contains two FRAME OBUs");
-    check(u.size() == 3 || u.size() == 4, "one TD, optional SEQ, two FRAMEs");
-    std::vector<FrameHeader> headers;
-    for (const auto& o : u)
-        if (o.type == 6)
-            headers.push_back(frame_header(o, false, true));
-    check(headers.size() == 2, "two frame headers are parseable");
-    check(!headers[0].show_frame, "install frame is hidden");
-    check(headers[1].show_frame, "shown frame is shown");
-    check(headers[0].refresh != 0, "install frame refreshes a slot");
-    check(headers[0].refresh != headers[1].refresh,
-        "hidden install and shown frame must not refresh the same slot");
+    check(!out.deferred, "successor releases held frame");
+    check(out.released_surface == 108, "released_surface names held frame");
+    check(out.completions == 1, "fast-path released frame has 1 completion (0 replays)");
+    check(t->held_surface() == VA_INVALID_ID, "followup frame with free slot is not held");
+    iris::codec::AccessUnit followup;
+    check(t->take_followup(followup), "successor with free slot is emitted as followup");
+    check(followup.completions == 1, "followup frame has 1 completion");
+    check(!followup.bytes.empty(), "followup frame has bytes");
+    {
+        std::vector<FrameHeader> h1, h2;
+        for (const auto& o : obus(out.bytes))
+            if (o.type == 6)
+                h1.push_back(frame_header(o, false, true));
+        for (const auto& o : obus(followup.bytes))
+            if (o.type == 6)
+                h2.push_back(frame_header(o, false, true));
+        check(h1.size() == 1 && h1[0].show_frame && h1[0].refresh == 0x02,
+            "fast-path held frame is shown and refreshes evicted slot 1 (0x02)");
+        check(h2.size() == 1 && h2[0].show_frame && h2[0].refresh != 0 && h2[0].refresh != h1[0].refresh,
+            "followup frame refreshes a distinct slot from released held frame");
+    }
+
+    // On-demand flush fallback: repeat with explicit flush() before Frame 10.
+    {
+        auto tf = iris::codec::make_av1_dpb(VAProfileAV1Profile0);
+        iris::codec::AccessUnit fout;
+        translate(key, *tf, fout);
+        for (unsigned frame = 2; frame <= 8; ++frame) {
+            auto pf = params(100 + frame - 1, false, frame - 1);
+            for (unsigned i = 0; i < kSlots; ++i)
+                pf.ref_frame_map[i] = i < frame - 1 ? static_cast<VASurfaceID>(100 + i)
+                    : VA_INVALID_SURFACE;
+            for (unsigned i = 0; i < 7; ++i)
+                pf.ref_frame_idx[i] = 0;
+            translate(pf, *tf, fout);
+        }
+        translate(full, *tf, fout);
+        check(fout.deferred && tf->held_surface() == 108, "fallback: frame 9 deferred");
+        check(tf->flush(fout), "on-demand flush emits held frame immediately");
+        check(fout.released_surface == 108 && fout.completions == 1 && !fout.deferred,
+            "flushed frame is 1-completion single unit for surface 108");
+        check(tf->held_surface() == VA_INVALID_ID, "held_ cleared after flush");
+        std::vector<FrameHeader> fh;
+        for (const auto& o : obus(fout.bytes))
+            if (o.type == 6)
+                fh.push_back(frame_header(o, false, true));
+        check(fh.size() == 1 && fh[0].show_frame && fh[0].refresh == 0,
+            "flushed frame emits with refresh=0 and enters pending_");
+        // Second flush must be a no-op and must NOT clear pending_.
+        check(!tf->flush(fout), "second flush is a no-op");
+
+        translate(p, *tf, fout);
+        check(!fout.deferred, "successor after flush is submitted immediately");
+        check(fout.completions == 2, "install unit after flush declares two completions");
+        const auto u = obus(fout.bytes);
+        unsigned frames = 0;
+        for (const auto& o : u)
+            if (o.type == 6)
+                ++frames;
+        check(frames == 2, "install unit contains two FRAME OBUs");
+        check(u.size() == 3 || u.size() == 4, "one TD, optional SEQ, two FRAMEs");
+        std::vector<FrameHeader> headers;
+        for (const auto& o : u)
+            if (o.type == 6)
+                headers.push_back(frame_header(o, false, true));
+        check(headers.size() == 2, "two frame headers are parseable");
+        check(!headers[0].show_frame, "install frame is hidden");
+        check(headers[1].show_frame, "shown frame is shown");
+        check(headers[0].refresh != 0, "install frame refreshes a slot");
+        check(headers[0].refresh != headers[1].refresh,
+            "hidden install and shown frame must not refresh the same slot");
+    }
 }
 
 // The successor must be able to name the pending picture through a real
@@ -335,6 +390,7 @@ void test_install_resolves_references_to_pending_surface()
     for (unsigned i = 0; i < 7; ++i)
         full.ref_frame_idx[i] = 0;
     translate(full, *t, out);
+    check(out.deferred && t->flush(out), "flush full-DPB frame into pending_");
 
     // Slot 1 is released, but the pending surface 108 stays live in slot 7
     // and every reference name points at it.
@@ -415,6 +471,7 @@ void test_hidden_install_target_stays_hidden()
     for (unsigned i = 0; i < kSlots; ++i)
         full.ref_frame_map[i] = 100 + i;
     translate(full, *t, out);
+    check(out.deferred && t->flush(out), "flush full-DPB frame into pending_ before hidden target");
 
     auto hidden = params(109, false, 9);
     hidden.pic_info_fields.bits.show_frame = 0;
@@ -773,6 +830,10 @@ void test_force_shown_promotes_client_hidden_frames()
         for (unsigned i = 0; i < kSlots; ++i)
             pending_hidden.ref_frame_map[i] = 500 + i;
         translate(pending_hidden, *ti, out);
+        check(out.deferred && ti->held_surface() == 508, "force_shown full-DPB hidden frame defers into held_");
+        check(ti->flush(out), "force_shown on-demand flush emits held hidden frame promoted");
+        check(!out.hidden && out.released_surface == 508 && out.completions == 1,
+            "flushed force_shown hidden frame is promoted non-hidden");
 
         auto hidden_install = params(509, false, 9);
         hidden_install.pic_info_fields.bits.show_frame = 0;
@@ -825,6 +886,194 @@ void test_force_shown_env_option()
         unsetenv("V4L2_VA_AV1_FORCE_SHOWN");
 }
 
+
+void test_a2_continuous_full_dpb_zero_replay()
+{
+    auto t = iris::codec::make_av1_dpb(VAProfileAV1Profile0);
+    iris::codec::AccessUnit out, followup;
+
+    auto key = params(100, true, 0);
+    for (unsigned i = 0; i < kSlots; ++i)
+        key.ref_frame_map[i] = VA_INVALID_SURFACE;
+    translate(key, *t, out);
+
+    for (unsigned frame = 2; frame <= 8; ++frame) {
+        auto p = params(100 + frame - 1, false, frame - 1);
+        for (unsigned i = 0; i < kSlots; ++i)
+            p.ref_frame_map[i] = i < frame - 1 ? static_cast<VASurfaceID>(100 + i) : VA_INVALID_SURFACE;
+        for (unsigned i = 0; i < 7; ++i)
+            p.ref_frame_idx[i] = 0;
+        translate(p, *t, out);
+    }
+
+    // Sliding window of 8 live surfaces across frames 9..14: every frame keeps
+    // all 8 slots full, evicting the oldest surface each step.
+    std::vector<VASurfaceID> live = { 100, 101, 102, 103, 104, 105, 106, 107 };
+    for (unsigned f = 9; f <= 14; ++f) {
+        const VASurfaceID sid = 100 + f - 1;
+        auto p = params(sid, false, f - 1);
+        for (unsigned i = 0; i < kSlots; ++i)
+            p.ref_frame_map[i] = live[i];
+        for (unsigned i = 0; i < 7; ++i)
+            p.ref_frame_idx[i] = i;
+        translate(p, *t, out);
+        if (f == 9) {
+            check(out.deferred, "sliding full-DPB frame 9 defers");
+            check(t->held_surface() == sid, "frame 9 is held");
+        } else {
+            check(!out.deferred, "sliding full-DPB successor releases prior held");
+            check(out.released_surface == sid - 1, "released_surface matches prior held");
+            check(out.completions == 1, "sliding full-DPB fast path has 0 replays (1 completion)");
+            check(!t->take_followup(followup), "full-DPB successor stays held (no followup)");
+            check(t->held_surface() == sid, "successor becomes new held_");
+            std::vector<FrameHeader> h;
+            for (const auto& o : obus(out.bytes))
+                if (o.type == 6)
+                    h.push_back(frame_header(o, false, true));
+            check(h.size() == 1 && h[0].refresh != 0, "released frame refreshes exact evicted slot");
+        }
+        // Slide window: evict oldest, insert current sid
+        live.erase(live.begin());
+        live.push_back(sid);
+    }
+
+    // EOS flush emits the final held frame (113) with 1 completion and refresh=0.
+    check(t->flush(out), "EOS flush emits final held frame");
+    check(out.released_surface == 113 && out.completions == 1, "EOS flush emits surface 113");
+    check(t->held_surface() == VA_INVALID_ID, "EOS flush leaves nothing held");
+}
+
+void test_a2_key_frame_restart_and_film_grain_and_exception()
+{
+    auto fill_eight = [&](iris::codec::Translator& t) {
+        iris::codec::AccessUnit out;
+        auto key = params(100, true, 0);
+        for (unsigned i = 0; i < kSlots; ++i)
+            key.ref_frame_map[i] = VA_INVALID_SURFACE;
+        translate(key, t, out);
+        for (unsigned frame = 2; frame <= 8; ++frame) {
+            auto p = params(100 + frame - 1, false, frame - 1);
+            for (unsigned i = 0; i < kSlots; ++i)
+                p.ref_frame_map[i] = i < frame - 1 ? static_cast<VASurfaceID>(100 + i) : VA_INVALID_SURFACE;
+            for (unsigned i = 0; i < 7; ++i)
+                p.ref_frame_idx[i] = 0;
+            translate(p, t, out);
+        }
+    };
+
+    // 1. KEY_FRAME while held_ is populated releases held_ (refresh=0) + followup KEY_FRAME.
+    {
+        auto t = iris::codec::make_av1_dpb(VAProfileAV1Profile0);
+        fill_eight(*t);
+        iris::codec::AccessUnit out, followup;
+        auto full = params(108, false, 8);
+        for (unsigned i = 0; i < kSlots; ++i)
+            full.ref_frame_map[i] = 100 + i;
+        translate(full, *t, out);
+        check(out.deferred && t->held_surface() == 108, "held before KEY_FRAME restart");
+
+        auto key2 = params(200, true, 0);
+        for (unsigned i = 0; i < kSlots; ++i)
+            key2.ref_frame_map[i] = VA_INVALID_SURFACE;
+        translate(key2, *t, out);
+        check(!out.deferred && out.released_surface == 108 && out.completions == 1,
+            "KEY_FRAME releases prior held frame with 1 completion");
+        check(t->take_followup(followup), "KEY_FRAME returned as followup");
+        check(followup.sequence_start && followup.completions == 1, "followup KEY_FRAME starts sequence");
+        check(t->held_surface() == VA_INVALID_ID, "nothing held after KEY_FRAME");
+    }
+
+    // 2. Active film grain frame is never deferred into held_.
+    {
+        auto t = iris::codec::make_av1_dpb(VAProfileAV1Profile0);
+        fill_eight(*t);
+        iris::codec::AccessUnit out;
+        auto grain = params(108, false, 8);
+        grain.seq_info_fields.fields.film_grain_params_present = 1;
+        grain.film_grain_info.film_grain_info_fields.bits.apply_grain = 1;
+        for (unsigned i = 0; i < kSlots; ++i)
+            grain.ref_frame_map[i] = 100 + i;
+        translate(grain, *t, out);
+        check(!out.deferred && t->held_surface() == VA_INVALID_ID && out.completions == 1,
+            "film grain frame is submitted immediately without deferring");
+    }
+
+    // 3. Invalid successor while held_ is populated leaves held_ intact.
+    {
+        auto t = iris::codec::make_av1_dpb(VAProfileAV1Profile0);
+        fill_eight(*t);
+        iris::codec::AccessUnit out;
+        auto full = params(108, false, 8);
+        for (unsigned i = 0; i < kSlots; ++i)
+            full.ref_frame_map[i] = 100 + i;
+        translate(full, *t, out);
+        check(out.deferred && t->held_surface() == 108, "held before invalid successor");
+
+        auto bad = params(109, false, 9);
+        for (unsigned i = 0; i < kSlots; ++i)
+            bad.ref_frame_map[i] = 100 + i;
+        bad.ref_frame_map[1] = 108;
+        bad.ref_frame_idx[0] = 200;
+        check(status_of([&] { translate(bad, *t, out); }) == VA_STATUS_ERROR_INVALID_PARAMETER,
+            "invalid successor throws INVALID_PARAMETER");
+        check(t->held_surface() == 108, "failed successor preserves held_ surface");
+
+        auto good = params(109, false, 9);
+        for (unsigned i = 0; i < kSlots; ++i)
+            good.ref_frame_map[i] = 100 + i;
+        good.ref_frame_map[1] = 108;
+        for (unsigned i = 0; i < 7; ++i)
+            good.ref_frame_idx[i] = 1;
+        translate(good, *t, out);
+        check(!out.deferred && out.released_surface == 108 && out.completions == 1,
+            "valid successor after error still releases held_ cleanly");
+    }
+}
+
+void test_a2_force_shown_fast_path()
+{
+    auto t = iris::codec::make_av1_dpb(VAProfileAV1Profile0, false, true);
+    iris::codec::AccessUnit out, followup;
+    auto k = params(500, true, 0);
+    for (unsigned i = 0; i < kSlots; ++i)
+        k.ref_frame_map[i] = VA_INVALID_SURFACE;
+    translate(k, *t, out);
+    for (unsigned frame = 2; frame <= 8; ++frame) {
+        auto p = params(500 + frame - 1, false, frame - 1);
+        for (unsigned i = 0; i < kSlots; ++i)
+            p.ref_frame_map[i] = i < frame - 1 ? static_cast<VASurfaceID>(500 + i) : VA_INVALID_SURFACE;
+        for (unsigned i = 0; i < 7; ++i)
+            p.ref_frame_idx[i] = 0;
+        translate(p, *t, out);
+    }
+    auto hidden_full = params(508, false, 8);
+    hidden_full.pic_info_fields.bits.show_frame = 0;
+    hidden_full.pic_info_fields.bits.showable_frame = 1;
+    for (unsigned i = 0; i < kSlots; ++i)
+        hidden_full.ref_frame_map[i] = 500 + i;
+    translate(hidden_full, *t, out);
+    check(out.deferred && t->held_surface() == 508, "force_shown fast path defers full-DPB hidden frame");
+
+    auto next = params(509, false, 9);
+    for (unsigned i = 0; i < kSlots; ++i)
+        next.ref_frame_map[i] = 500 + i;
+    next.ref_frame_map[1] = VA_INVALID_SURFACE;
+    next.ref_frame_map[7] = 508;
+    for (unsigned i = 0; i < 7; ++i)
+        next.ref_frame_idx[i] = 7;
+    translate(next, *t, out);
+    check(!out.deferred && out.released_surface == 508 && out.completions == 1 && !out.hidden,
+        "force_shown fast path releases hidden frame promoted (1 completion)");
+    check(t->take_followup(followup) && followup.completions == 1 && !followup.hidden,
+        "force_shown fast path emits followup (1 completion)");
+    std::vector<FrameHeader> h1;
+    for (const auto& o : obus(out.bytes))
+        if (o.type == 6)
+            h1.push_back(frame_header_full(o));
+    check(h1.size() == 1 && h1[0].show_frame && h1[0].refresh == 0x02,
+        "force_shown fast path released frame has show_frame=1 and exact refresh=0x02");
+}
+
 int main()
 {
     try {
@@ -840,6 +1089,9 @@ int main()
         test_flush_has_no_tail();
         test_rejects_tiles_outside_the_data();
         test_rejects_reference_index_outside_the_map();
+        test_a2_continuous_full_dpb_zero_replay();
+        test_a2_key_frame_restart_and_film_grain_and_exception();
+        test_a2_force_shown_fast_path();
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << '\n';
         return 1;

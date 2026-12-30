@@ -65,8 +65,18 @@ public:
     // `out.deferred` means "come back after the next picture"; `flush()`
     // releases whatever is still held.
     virtual void translate(const Picture& picture, AccessUnit& out) = 0;
-    // Release a held picture at end of stream. Returns false when nothing
-    // was held.
+    // When translate() releases a previously held picture into `out` and the
+    // newly submitted picture is also immediately ready (e.g. a KEY_FRAME
+    // sequence restart, a free DPB slot, or a frame that cannot be deferred),
+    // `take_followup()` retrieves that second access unit so the caller can
+    // submit both in order during the same vaEndPicture.
+    virtual bool take_followup(AccessUnit& out)
+    {
+        (void)out;
+        return false;
+    }
+    // Release a held picture on demand (sync/export/read/reuse/destroy) or at
+    // end of stream. Returns false when nothing was held.
     virtual bool flush(AccessUnit& out) = 0;
     // The surface the flushed/deferred AU belongs to (AV1 only).
     virtual uint32_t held_surface() const { return VA_INVALID_ID; }

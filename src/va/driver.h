@@ -86,7 +86,7 @@ struct Surface {
     unsigned acquired_handles = 0;
     // A decode error or a released-while-pending token. Reported by
     // syncSurface until the surface starts a new picture.
-    bool failed = false;
+    std::atomic<bool> failed { false };
     // Pixels this driver produced through a VideoProc picture, not a decode
     // completion. vaGetImage reads `stable`; no session owns the surface.
     bool vpp_pixels = false;
@@ -157,10 +157,14 @@ struct Context {
     VAEntrypoint entrypoint = VAEntrypointVLD;
     unsigned width = 0, height = 0;
     std::unique_ptr<iris::codec::Translator> translator;
-    // The translator is stateful and not thread-safe. Only the decoder
-    // thread reaches it, under this lock; it is never taken while the
-    // driver mutex is held.
+    // The translator is stateful and not thread-safe. Reached under this lock
+    // from vaEndPicture and from zero-wait on-demand flush paths; never taken
+    // while DriverData::mutex is held (lock order: translate_mutex -> mutex).
     std::mutex translate_mutex;
+    // Lock-free mirror of translator->held_surface() updated under
+    // translate_mutex only after a released picture has been submitted to the
+    // session, so non-held surfaces and non-AV1 codecs skip translate_mutex.
+    std::atomic<VASurfaceID> held_surface_id { VA_INVALID_ID };
     // Shared so a vaSyncSurface in flight on another thread keeps the
     // session alive while vaDestroyContext drops the context's reference.
     std::shared_ptr<iris::Session> session;
@@ -398,9 +402,17 @@ void finish_grain(DriverData& d, const std::shared_ptr<Surface::GrainJob>& job,
 // surface must not report a synthesis that will never run.
 void abandon_grain(DriverData& d, const std::shared_ptr<Surface::GrainJob>& job);
 
+// Zero-wait on-demand flush of a translator-held AV1 picture. Must be called
+// without holding DriverData::mutex. When `only_id != VA_INVALID_ID`, flushes
+// only if that surface is the one currently held; `preloaded` supplies the
+// Surface when the caller already removed it from DriverData::surfaces.
+void flush_held_if(DriverData& d, Context& c, VASurfaceID only_id,
+    std::shared_ptr<Surface> preloaded = nullptr);
+void flush_held_any(DriverData& d, Context& c);
+
 // Whether the surface's pixels are still being produced: a decode on its own
 // target, or a film grain blend from another surface's picture.
-bool producing(DriverData& d, const Surface& surface);
+bool producing(DriverData& d, const Surface& surface, VASurfaceID id);
 
 // Publish policy for the next picture on this surface through `session`.
 iris::Publish publish_policy(const DriverData& d, const Surface& surface, const iris::Session& session);

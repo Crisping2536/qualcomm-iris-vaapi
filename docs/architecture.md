@@ -1182,23 +1182,30 @@ regenerated from the pinned modules and compared by `test/run-static-checks.sh`.
     Copy on decode and stage into a CAPTURE-layout buffer on encode. Any
     invalid geometry, overlapping plane, unsupported modifier or multi-object
     descriptor is `VA_STATUS_ERROR_INVALID_PARAMETER` at creation.
-17. An AV1 picture is submitted at `vaEndPicture`. The internal eight-slot
-    DPB assigns refresh slots itself and rewrites `ref_frame_idx[]` to those
-    slot numbers, so no successor is needed to name refreshed slots. When all
-    eight slots are still referenced, the previous uncommitted picture is
-    replayed as a hidden NOSHOW frame in the same temporal unit before the
-    shown frame; `AccessUnit::completions = 2` and both completions carry one
-    token. The first NOSHOW half is invisible and consumes one Import buffer
-    without publishing pixels; `Target::invisible` counts it so the second
-    half is always the client picture, including when that picture's own
-    `show_frame=0` makes both halves NOSHOW. A NOSHOW LAST marker at a DRC
-    boundary names no picture and is consumed as invisible. A client
-    `show_frame=0` picture is submitted immediately with no client pixels to
-    publish. A new key frame clears internal slot identities and starts a
-    fresh sequence;
-    EOS has no held tail to guess or release. `vaSyncSurface`, `vaGetImage`,
-    `vaDeriveImage` and `vaExportSurfaceHandle` wait for the picture's own
-    completion, never for a later access unit.
+17. The AV1 internal eight-slot DPB assigns refresh slots itself and rewrites
+    `ref_frame_idx[]` to those slot numbers. Whenever at least one slot is
+    free, the frame resets all slots, or film grain is active, the picture is
+    submitted immediately at `vaEndPicture`. When all eight slots are still
+    referenced and no film grain is active, the translator holds that single
+    picture lazily (`held_`): if a pipelined successor arrives first, its
+    `ref_frame_map` names the evicted slot directly and the held picture is
+    submitted once with exact `refresh = 1 << k` (single completion, zero
+    replay); if the client calls `vaSyncSurface`, `vaExportSurfaceHandle`,
+    `vaQuerySurfaceStatus`, `vaGetImage`, `vaDeriveImage`, `vaPutImage`, VPP,
+    Encode, `vaBeginPicture`, `vaDestroySurfaces`, or `vaDestroyContext` on
+    the held surface before a successor arrives, it is flushed immediately
+    without waiting (`refresh = 0`) and transferred to `pending_`, falling
+    back to the two-completion hidden NOSHOW install replay (`completions = 2`)
+    when a later successor still references it. The first NOSHOW half is
+    invisible and consumes one Import buffer without publishing pixels;
+    `Target::invisible` counts it so the second half is always the client
+    picture, including when that picture's own `show_frame=0` makes both
+    halves NOSHOW. A NOSHOW LAST marker at a DRC boundary names no picture
+    and is consumed as invisible. A new key frame flushes any held picture,
+    clears internal slot identities, and starts a fresh sequence; EOS
+    (`vaDestroyContext`) flushes any held picture before draining.
+    `vaSyncSurface`, `vaGetImage`, `vaDeriveImage`, `vaExportSurfaceHandle`,
+    and `vaQuerySurfaceStatus` never wait for a later access unit.
 18. An AV1 hidden picture (`show_frame=0`) is published, not failed. The node
     returns it with the ERROR flag, no KEYFRAME/PFRAME/BFRAME bit and zero
     bytes used. On a stock kernel it also has a zero timestamp and only the

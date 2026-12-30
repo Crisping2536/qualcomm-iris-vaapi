@@ -290,12 +290,16 @@ void abandon_grain(DriverData& d, const std::shared_ptr<Surface::GrainJob>& job)
     settle_grain_job(d, job, false);
 }
 
-bool producing(DriverData& d, const Surface& surface)
+bool producing(DriverData& d, const Surface& surface, VASurfaceID id)
 {
     std::lock_guard<std::recursive_mutex> lock(d.mutex);
     // A grain job exists only while endPicture is still blending it; after
-    // that the surface has pixels no caller has been handed yet.
-    return surface.rendering() || surface.grain != nullptr;
+    // that the surface has pixels no caller has been handed yet. A translator-
+    // held AV1 picture also counts as producing so vaGetImage/vaDeriveImage/
+    // vaPutImage flush and sync it first.
+    auto owner = owner_of(d, surface);
+    const bool held = owner && owner->held_surface_id.load(std::memory_order_acquire) == id;
+    return surface.rendering() || surface.grain != nullptr || held;
 }
 
 VAStatus createSurfaces2(VADriverContextP ctx, unsigned format, unsigned width, unsigned height, VASurfaceID* ids,
@@ -449,8 +453,13 @@ VAStatus destroySurfaces(VADriverContextP ctx, VASurfaceID* ids, int count)
 {
     return guarded(ctx, "destroySurfaces", [&] {
         auto& d = data(ctx);
-        std::vector<std::shared_ptr<Surface>> doomed;
-        std::vector<std::shared_ptr<iris::Session>> sessions;
+        struct Doomed {
+            VASurfaceID id;
+            std::shared_ptr<Surface> surface;
+            std::shared_ptr<Context> owner;
+            std::shared_ptr<iris::Session> session;
+        };
+        std::vector<Doomed> doomed;
         {
             std::lock_guard<std::recursive_mutex> lock(d.mutex);
             // Validate the whole batch before touching the table. A busy
@@ -469,8 +478,7 @@ VAStatus destroySurfaces(VADriverContextP ctx, VASurfaceID* ids, int count)
                 auto it = d.surfaces.find(ids[i]);
                 if (it == d.surfaces.end())
                     continue;
-                doomed.push_back(it->second);
-                sessions.push_back(session_of(d, *it->second));
+                doomed.push_back({ ids[i], it->second, owner_of(d, *it->second), session_of(d, *it->second) });
                 // A synthesis belongs to the picture that is running it, and
                 // that picture holds the job; the surface it would land on is
                 // being destroyed, so the job is dropped here.
@@ -478,12 +486,20 @@ VAStatus destroySurfaces(VADriverContextP ctx, VASurfaceID* ids, int count)
                 d.surfaces.erase(it);
             }
         }
-        // Release outside the table lock: release() takes the session lock
-        // and may complete a deferred reconfigure.
-        for (size_t i = 0; i < doomed.size(); ++i) {
-            auto& s = doomed[i];
-            if (sessions[i])
-                sessions[i]->release(s->target);
+        // Flush any translator-held picture and release outside the table lock:
+        // flush_held_if() takes translate_mutex and release() takes the session
+        // lock and may complete a deferred reconfigure.
+        for (auto& item : doomed) {
+            auto& s = item.surface;
+            if (item.owner) {
+                try {
+                    flush_held_if(d, *item.owner, item.id, s);
+                } catch (const std::exception&) {
+                    // Best-effort flush before tearing down a doomed surface.
+                }
+            }
+            if (item.session)
+                item.session->release(s->target);
             if (s->stable && d.copier)
                 d.copier->forget(s->stable->id());
             if (s->target->frame && d.copier)
@@ -525,6 +541,8 @@ VAStatus syncSurface(VADriverContextP ctx, VASurfaceID id)
                 encoded->session->wait_input(encoded->ticket);
             return VA_STATUS_SUCCESS;
         }
+        if (owner)
+            flush_held_if(d, *owner, id, s);
         return wait_for(d, std::move(session), s);
     });
 }
@@ -562,12 +580,19 @@ VAStatus querySurfaceStatus(VADriverContextP ctx, VASurfaceID id, VASurfaceStatu
     return guarded(ctx, "querySurfaceStatus", [&] {
         auto& d = data(ctx);
         std::shared_ptr<Surface> s;
+        std::shared_ptr<Context> owner;
         std::shared_ptr<iris::Session> session;
         {
             std::lock_guard<std::recursive_mutex> lock(d.mutex);
             s = surface(d, id);
+            owner = owner_of(d, *s);
             session = session_of(d, *s);
         }
+        // A client that polls vaQuerySurfaceStatus on a held AV1 picture
+        // expects it to finish without submitting a successor; flush now so
+        // polling never deadlocks.
+        if (owner)
+            flush_held_if(d, *owner, id, s);
         // A client that polls instead of syncing still drives completions.
         if (s->rendering() && session)
             session->service();
@@ -665,12 +690,16 @@ VAStatus exportSurfaceHandle(VADriverContextP ctx, VASurfaceID id, uint32_t mem_
         iris::require(mem_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, "export requires DRM_PRIME_2",
             VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE);
         std::shared_ptr<Surface> s;
+        std::shared_ptr<Context> owner;
         std::shared_ptr<iris::Session> session;
         {
             std::lock_guard<std::recursive_mutex> lock(d.mutex);
             s = surface(d, id);
+            owner = owner_of(d, *s);
             session = session_of(d, *s);
         }
+        if (owner)
+            flush_held_if(d, *owner, id, s);
         // The client wants pixels: finish the picture first. Asking even when
         // the target has stopped rendering is what catches a picture the
         // firmware already failed; exporting it would hand out a buffer that
