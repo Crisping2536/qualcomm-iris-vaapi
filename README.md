@@ -65,9 +65,11 @@ entrypoint.
 - Distribution: Fedora 44 is the qualified baseline. `packaging/` and `debian/`
   carry Fedora, Arch and Debian/Ubuntu arm64 packages.
 - Kernel: `sheng-7.3.4` (`87ac0f2347eb`) with patches 0008-0009, or
-  `sheng-7.2.6` (`42f3b40c702a`) with 0001-0004; both are qualified. Each
-  capability is advertised only when the loaded module provides it. Sources and
-  rebuild instructions are in `packaging/kernel/`.
+  `sheng-7.2.6` (`42f3b40c702a`) with 0001-0004; both are qualified. Optional
+  patch 0018 (`capture_fence`) adds implicit write fences on DMABUF CAPTURE
+  buffers so pre-exporting clients stay asynchronous. Each capability is
+  advertised only when the loaded module provides it. Sources and rebuild
+  instructions are in `packaging/kernel/`.
 
 ## Install
 
@@ -128,16 +130,19 @@ governor. At 1080p and 4 Mbit/s, H.264 encodes 4.4x faster than libx264
 ## Memory model
 
 - **Direct**: the client exports the surface the driver allocated, after decode.
-- **Import**: the client allocates DMA-BUFs and passes them before decode.
-  Zero copy on decode-order kernels.
+- **Import**: the client allocates DMA-BUFs and passes them before decode, or
+  exports composed-layer Wayland buffers (`VA_EXPORT_SURFACE_COMPOSED_LAYERS`,
+  such as `mpv --vo=dmabuf-wayland`). Zero copy on decode-order kernels.
 - **Copy**: firmware decodes into driver-owned slots and the GPU blits into
-  client buffers. Used on stock kernels and for the second half of an in-context
-  AV1 resolution change.
+  client buffers. Used on stock kernels, when live Direct headroom is
+  exhausted, and for layout mismatches (such as the second half of an
+  in-context AV1 resolution change).
 
-Imported DMA-BUFs must match the native CAPTURE layout: one linear object with a
-128-byte aligned pitch, or four R8 layers at the kernel's Q08C offsets under the
-`QCOM_COMPRESSED` modifier. Anything else returns
-`VA_STATUS_ERROR_INVALID_PARAMETER`.
+Linear DMA-BUFs with non-native pitches or chroma offsets are accepted and
+handled through Copy (decode) or staging (encode); Import requires the native
+CAPTURE layout (128-byte aligned NV12 / 256-byte P010 pitch, or four R8 layers
+at the kernel's Q08C offsets under `QCOM_COMPRESSED`). Invalid or unsupported
+descriptors return `VA_STATUS_ERROR_INVALID_PARAMETER`.
 
 ## Known limits
 
@@ -155,8 +160,9 @@ Imported DMA-BUFs must match the native CAPTURE layout: one linear object with a
   it.
 - **8K Direct**: Direct publication at 8K needs the experimental
   `capture_sg=1`, which is off by default and not part of the qualified module;
-  without it Auto publishes Copy. A client that holds every slot leaves the
-  drain no buffer for LAST, so HEVC and VP9 report a failed drain.
+  without it Auto publishes Copy. Under `Auto`, live headroom gating keeps the
+  firmware minimum unpinned by falling back per picture to Copy; forcing
+  `V4L2_VA_PUBLISH=direct` bypasses that gate and can still starve LAST.
 - **Encode**: slices become a macroblock budget under CBR or CQP, up to 60 fps
   and 4096x2160, and need 0013. Tiles, long-term references and per-layer
   bitrates are not offered. B pictures, ROI, temporal layers and rolling-row

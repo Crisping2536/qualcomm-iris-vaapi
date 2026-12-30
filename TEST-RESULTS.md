@@ -157,6 +157,39 @@ by `iris_driver`, using `LIBVA_DRIVERS_PATH` build-tree overrides from source
     `iris-browser-acceptance.sh` (4K60 H.264 8 s) `PASS frames=477 dropped=1
     VaapiVideoDecoder`; `dmesg` clean and boot ID unchanged.
 
+### Live Direct headroom, `copy_scratch` and composed-layer exports (#31, #32)
+
+Measured on boot `e4e45271-7f70-4394-8587-7678ecc14717`, kernel
+`7.4.0-sm8550-740+` (`capture_fence=Y`), decoder `/dev/video26` and encoder
+`/dev/video27` resolved by `iris_driver` (`dmesg` clean, boot ID unchanged):
+
+- **Live Direct headroom + `copy_scratch` (#31, build-tree `98352895fb84` and
+  installed `0385681d…` from `cb2ff5a`)**:
+  - 4K P010 HEVC (`bframes=4:ref=4`, `-extra_hw_frames 4`, `pool=16`,
+    `firmware-min=7`): previously stalled with `queued=0 held=16` and
+    `session failed: no LAST after STOP`; now passes with `md5_diff=0`,
+    `direct=48 copy_gpu=32`, clean `last=1` (also exact at `-extra_hw_frames 12`,
+    holding one fewer 24 MiB DMA-BUF at peak and steady state than without
+    `copy_scratch`).
+  - Zero-copy & regressions: `iris-zero-copy-suite.sh` PASS (`direct=24`,
+    `copy=0`); `iris-matrix.sh` 4/4 codecs 48/48 exact;
+    `iris-two-player-gate.sh` (2× 1080p H.264 `bframes=3:ref=4`, `pool=32`)
+    PASS (`direct=120 copy=0` per lane); Chrome 158 Wayland
+    `VaapiVideoDecoder` (`platform=True`): H.264 `239/0 dropped`, AV1
+    `237/0 dropped`.
+- **Composed-layer Wayland direct scanout (#32, build-tree `8eb78e286c31` and
+  installed `11abd207…` from `bc422ef`)**:
+  - `mpv 0.41.0 --hwdec=vaapi --vo=dmabuf-wayland` with no environment
+    overrides: auto-selects `memory=import` across H.264 1080p (`import=90`),
+    HEVC 1080p (`import=90`), HEVC P010 1080p (`import=90`), VP9 720p
+    (`import=60`) and AV1 720p (`import=62`), all `direct=0 copy=0 errors=0
+    drops=0 misplaced=0 retained=0 detached=0`.
+  - Non-caching clients stay on `Direct`: `mpv --vo=gpu` and `--vo=gpu-next`
+    both run `memory=mmap` (`direct=90 import=0 copy=0`); explicit
+    `V4L2_VA_PUBLISH=direct` overrides `composed_export`;
+    `iris-zero-copy-suite.sh` PASS (`direct=24`); Chrome 158 H.264
+    `VaapiVideoDecoder` `239/0 dropped`.
+
 ### Media clients
 
 Three desktop players selected the driver's decoder on the installed package
@@ -186,7 +219,8 @@ on aarch64. `vaQueryVideoProcFilterCaps ... (32)` is
 which Kodi omits its VA-API deinterlacing methods; interlaced content is
 refused before the node, so that filter has no source.
 
-mpv needs `--vo=gpu`; with `--vo=null` it reports `DR failed - disabling`
+mpv works with `--vo=gpu`, `--vo=gpu-next`, or `--vo=dmabuf-wayland` (auto
+Import, zero-copy); with `--vo=null` it reports `DR failed - disabling`
 because the null output does not take vaapi frames. Its surface probe draws
 one driver warning, `surface pixel format does not match the RT format`, when
 it asks for a `vaapi/rgba` surface against a YUV420 config; the driver refuses

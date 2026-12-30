@@ -50,7 +50,7 @@ AV1 film grain 合成在用户态完成。客户端给出独立的 `current_disp
 - 平台：高通 SM8550（HFI gen2 Iris VPU），aarch64。
 - 核心依赖：`libva` >= 1.1，`libdrm` >= 2.4.52。GPU 拷贝引擎需要 EGL、GLES 与 GBM。
 - 发行版：Fedora 44 是基准。`packaging/` 与 `debian/` 提供 Fedora、Arch 与 Debian/Ubuntu arm64 包。
-- 内核：`sheng-7.3.4`（`87ac0f2347eb`）配 0008-0009，或 `sheng-7.2.6`（`42f3b40c702a`）配 0001-0004，两者均已验收。7.3.4 上 0013 增加编码多切片控件，0014 增加 HEVC Main 10 的 P010 输入；驱动只在已加载模块提供该能力时声明。原版内核上仍可构建安装，降级方式见「已知限制」。补丁在 `packaging/kernel/`。
+- 内核：`sheng-7.3.4`（`87ac0f2347eb`）配 0008-0009，或 `sheng-7.2.6`（`42f3b40c702a`）配 0001-0004，两者均已验收。7.3.4 上 0013 增加编码多切片控件，0014 增加 HEVC Main 10 的 P010 输入，可选补丁 0018（`capture_fence`）为 DMABUF CAPTURE 挂隐式写 fence 以保持预导出客户端异步零拷贝；驱动只在已加载模块提供该能力时声明。原版内核上仍可构建安装，降级方式见「已知限制」。补丁在 `packaging/kernel/`。
 
 ## 安装
 
@@ -100,10 +100,10 @@ HEVC Main 8-bit，FFmpeg 8.1.3。CPU 锁最高频，GPU 锁 680 MHz。解码不�
 ## 缓冲模型
 
 - **Direct**：客户端导出驱动分配的表面，解码后直接使用。
-- **Import**：客户端在解码前分配并传入 DMA-BUF。在解码顺序内核上零拷贝。
-- **Copy**：固件解码到驱动槽位，GPU 复制到客户端缓冲区。用于原版内核，以及同一 VA 上下文内 AV1 分辨率切换后的后半段。
+- **Import**：客户端在解码前分配并传入 DMA-BUF，或使用 Wayland 组合层导出（`VA_EXPORT_SURFACE_COMPOSED_LAYERS`，如 `mpv --vo=dmabuf-wayland`）。在解码顺序内核上零拷贝。
+- **Copy**：固件解码到驱动槽位，GPU 复制到客户端缓冲区。用于原版内核、Direct 活水位余量耗尽时，以及布局不匹配场景（如同一 VA 上下文内 AV1 分辨率切换后的后半段）。
 
-导入的 DMA-BUF 必须符合原生 CAPTURE 布局：单一线性对象，跨度 128 字节对齐。UBWC 表面导入的是按内核 Q08C 偏移排列的四个 R8 层，修饰符为 `QCOM_COMPRESSED`。其他情况返回 `VA_STATUS_ERROR_INVALID_PARAMETER`。
+非原生跨度或色度偏移的线性 DMA-BUF 也可导入，解码自动回退 Copy、编码走 staging 缓冲；零拷贝 Import 仍要求原生 CAPTURE 布局（NV12 128 字节 / P010 256 字节跨度对齐，或 `QCOM_COMPRESSED` 下按内核 Q08C 偏移排列的四个 R8 层）。非法或不支持的描述符返回 `VA_STATUS_ERROR_INVALID_PARAMETER`。
 
 ## 已知限制
 
@@ -111,7 +111,7 @@ HEVC Main 8-bit，FFmpeg 8.1.3。CPU 锁最高频，GPU 锁 680 MHz。解码不�
 - **AV1 分辨率切换**：上下文内切换后，继续按旧几何导出表面的客户端在这些帧上得到 GPU 拷贝。Chromium 播本地文件时可能选软件 AV1 解码器，是否走硬件以浏览器门禁为准。
 - **原版内核**：解码降级为 GPU 拷贝，IDR 请求改为移动 intra period。
 - **超过 8K**：节点声明上限 8192x8192。H.264 和 AV1 能解 8192x4352；HEVC 和 VP9 停在 8192x4320，再高就在第一次出队失败。
-- **8K Direct**：8K 走 Direct 需要实验性的 `capture_sg=1`，默认关闭，不属于已验证组合；没有它自动策略走 Copy。客户端占满所有槽位时，drain 没有缓冲区接收终止的 LAST，HEVC 和 VP9 会报 drain 失败。
+- **8K Direct**：8K 走 Direct 需要实验性的 `capture_sg=1`，默认关闭，不属于已验证组合；没有它自动策略走 Copy。`Auto` 下活水位门禁会逐帧回退 Copy 以保住固件最小槽位；仅强制 `V4L2_VA_PUBLISH=direct` 时仍可能占满槽位导致 drain 拿不到 LAST。
 - **编码**：客户端给出的切片列表变成宏块预算，仅 CBR 或 CQP、≤60 fps、≤4096x2160，并需要 0013 内核补丁；没有补丁时每帧只有一整片。分块返回 `VA_STATUS_ERROR_UNIMPLEMENTED`。ROI 需 `V4L2_VA_ROI` 开启并安装 0017：固件正常完成元数据缓冲区，但编出的图像逐字节相同，所以默认不声明区域。B 帧需 `V4L2_VA_B_FRAMES` 开启，仅 H.264，客户端需保持三帧在途。
 - **时域分层与 intra refresh**：`VAEncMiscParameterTemporalLayerStructure` 给出 1-6 层，固件按层数自行推导成员关系，不支持逐层码率。滚动行 intra refresh 在 CBR 下生效，VBR/CQP 下拒绝。`ltr_count`/`frame_ltr_index`/`use_ltr_frames` 不声明。
 - **封装头**：HEVC 编码答 `VA_ENC_PACKED_HEADER_MISC`，把客户端的原始头插在参数集之后，FFmpeg `hevc_vaapi` 的 HDR10 与字幕 SEI 走这条路。H.264 答 0：`h264_vaapi` 的 buffering period SEI 按 id 引用 SPS，而只声明 MISC 时 FFmpeg 不会自己写参数集，CBR/VBR 编码会在客户端内部失败。序列头与 slice 头仍不支持，固件自己写。

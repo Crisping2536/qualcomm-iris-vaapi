@@ -118,7 +118,7 @@ invoking user's home; the rest are set in the client.
 
 | Client | Setting |
 | --- | --- |
-| mpv | `hwdec=vaapi` in `~/.config/mpv/mpv.conf`, or `--hwdec=vaapi` per run |
+| mpv | `hwdec=vaapi` in `~/.config/mpv/mpv.conf`, or `--hwdec=vaapi` per run (`--vo=dmabuf-wayland` works zero-copy with no extra env) |
 | VLC | Preferences -> Input / Codecs -> Hardware-accelerated decoding: **VA-API video decoder via DRM** |
 | Sunshine | Encoder `h264_vaapi` or `hevc_vaapi` |
 | Firefox | `media.hardware-video-decoding.force-enabled` = `true` in `about:config` (or in `user.js`, which `iris-configure-clients` writes) |
